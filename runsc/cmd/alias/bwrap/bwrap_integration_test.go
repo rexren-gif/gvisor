@@ -26,6 +26,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
@@ -176,6 +177,365 @@ func TestBind(t *testing.T) {
 	if string(output) != contents {
 		t.Errorf("written bind mount contents = %q, want %q", output, contents)
 	}
+}
+
+// TestBindTry checks that --bind-try and --ro-bind-try mount an existing SRC
+// and skip a missing one.
+func TestBindTry(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	for _, dir := range []string{"/mnt", "/opt"} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("bind destination %s is not a directory: %v", dir, err)
+		}
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	workDir := t.TempDir()
+	const contents = "bind-try contents\n"
+	if err := os.WriteFile(filepath.Join(workDir, "input"), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// keep holds a file that a skipped mount at /mnt/keep must leave visible.
+	if err := os.Mkdir(filepath.Join(workDir, "keep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "keep", "marker"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(workDir, "missing")
+	cmd := exec.Command(specutils.ExePath,
+		"--root", newRunRootDir(t), "bwrap",
+		"--ro-bind", "/", "/",
+		"--bind-try", workDir, "/mnt",
+		"--bind-try", missing, "/mnt/keep",
+		"--ro-bind-try", missing, "/mnt/keep",
+		// A skipped mount creates no mount point on the host.
+		"--bind-try", missing, "/mnt/newdest",
+		// --dir creates newdir on the host, so the mount at /opt is kept.
+		"--dir", "/mnt/newdir",
+		"--ro-bind-try", filepath.Join(workDir, "newdir"), "/opt",
+		"--", "/bin/sh", "-ec",
+		"cat /mnt/input; cp /mnt/input /mnt/output; test -e /mnt/keep/marker; "+
+			"touch /mnt/newdir/probe; test -e /opt/probe; ! touch /opt/denied 2>/dev/null")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := testutil.RunCmd(cmd); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+	if got := stdout.String(); got != contents {
+		t.Errorf("bind mount contents = %q, want %q", got, contents)
+	}
+	if output, err := os.ReadFile(filepath.Join(workDir, "output")); err != nil {
+		t.Errorf("--bind-try mount is not writable: %v", err)
+	} else if string(output) != contents {
+		t.Errorf("written bind mount contents = %q, want %q", output, contents)
+	}
+	// runsc parses the leading flags with Go's flag package before the bwrap
+	// parser runs, so check that a command line can start with each -try flag.
+	for _, name := range []string{"--bind-try", "--ro-bind-try"} {
+		cmd := exec.Command(specutils.ExePath,
+			"--root", newRunRootDir(t), "bwrap",
+			name, missing, "/mnt",
+			"--ro-bind", "/", "/",
+			"--", "/bin/true")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Errorf("runsc bwrap %s failed: %v\nStderr: %s", name, err, stderr.String())
+		}
+	}
+	for _, path := range []string{missing, filepath.Join(workDir, "newdest")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s exists after the run: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "newdir", "denied")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("--ro-bind-try mount is writable: %v", err)
+	}
+}
+
+// TestBindTrySymlinks checks that a -try mount whose SRC goes through a
+// symlink shows the directory that SRC resolves to.
+func TestBindTrySymlinks(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	for _, dir := range []string{"/mnt", "/opt"} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("bind destination %s is not a directory: %v", dir, err)
+		}
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	workDir := t.TempDir()
+	for _, dir := range []string{"releases/v1", "real"} {
+		if err := os.MkdirAll(filepath.Join(workDir, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "secret"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"current": "releases/v1", "alias": "real"} {
+		if err := os.Symlink(target, filepath.Join(workDir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("DotDotAfterSymlink", func(t *testing.T) {
+		// current/.. is releases, which holds v1 but not secret.
+		cmd := exec.Command(specutils.ExePath,
+			"--root", newRunRootDir(t), "bwrap",
+			"--ro-bind", "/", "/",
+			"--ro-bind-try", filepath.Join(workDir, "current")+"/..", "/opt",
+			"--", "/bin/sh", "-ec", "test -d /opt/v1; test ! -e /opt/secret")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+	})
+
+	t.Run("SourceFromDirThroughSymlink", func(t *testing.T) {
+		// alias/new is the directory that --dir creates, so the read-only
+		// mount stays on top of it.
+		cmd := exec.Command(specutils.ExePath,
+			"--root", newRunRootDir(t), "bwrap",
+			"--ro-bind", "/", "/",
+			"--bind", filepath.Join(workDir, "real"), "/mnt",
+			"--dir", "/mnt/new",
+			"--ro-bind-try", filepath.Join(workDir, "alias", "new"), "/mnt/new",
+			"--", "/bin/sh", "-c", "touch /mnt/new/probe 2>&1; echo status=$?")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+		if got := stdout.String(); !strings.Contains(got, "Read-only file system") || strings.Contains(got, "status=0") {
+			t.Errorf("touch in --ro-bind-try mount: %q, want EROFS", got)
+		}
+		entries, err := os.ReadDir(filepath.Join(workDir, "real", "new"))
+		if err != nil {
+			t.Fatalf("--dir did not create the host directory: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("host directory has entries %v, want none", entries)
+		}
+	})
+}
+
+// TestBindSourceLookup checks the host files that bind mounts show when the
+// lookup of SRC goes through bind mounts, procfs links, or directories that
+// the caller cannot search.
+func TestBindSourceLookup(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	for _, dir := range []string{"/mnt", "/opt", "/srv"} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("bind destination %s is not a directory: %v", dir, err)
+		}
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// bindMount mounts src at dst until the test ends.
+	bindMount := func(t *testing.T, src, dst string) {
+		t.Helper()
+		if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
+			t.Fatalf("bind mount %s at %s: %v", src, dst, err)
+		}
+		t.Cleanup(func() {
+			if err := unix.Unmount(dst, unix.MNT_DETACH); err != nil {
+				t.Errorf("unmount %s: %v", dst, err)
+			}
+		})
+	}
+
+	t.Run("SourceFromDirThroughBindMount", func(t *testing.T) {
+		// alias is a bind mount of real, so alias/new is the directory that
+		// --dir creates, and the read-only mount stays on top of it.
+		workDir := t.TempDir()
+		real, alias := filepath.Join(workDir, "real"), filepath.Join(workDir, "alias")
+		for _, dir := range []string{real, alias} {
+			if err := os.Mkdir(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bindMount(t, real, alias)
+		cmd := exec.Command(specutils.ExePath,
+			"--root", newRunRootDir(t), "bwrap",
+			"--ro-bind", "/", "/",
+			"--bind", real, "/mnt",
+			"--dir", "/mnt/new",
+			"--ro-bind-try", filepath.Join(alias, "new"), "/mnt/new",
+			"--", "/bin/sh", "-c", "touch /mnt/new/probe 2>&1; echo status=$?")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+		if got := stdout.String(); !strings.Contains(got, "Read-only file system") || strings.Contains(got, "status=0") {
+			t.Errorf("touch in --ro-bind-try mount: %q, want EROFS", got)
+		}
+		entries, err := os.ReadDir(filepath.Join(real, "new"))
+		if err != nil {
+			t.Fatalf("--dir did not create the host directory: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("host directory has entries %v, want none", entries)
+		}
+	})
+
+	t.Run("ProcLinkThroughBindMount", func(t *testing.T) {
+		// A peer process has a private mount at the marker directory. peer
+		// is a bind mount of the procfs directory of that process, so
+		// peer/root is a procfs link on a mount whose parent is not procfs.
+		workDir := t.TempDir()
+		markerDir, peer := filepath.Join(workDir, "m"), filepath.Join(workDir, "peer")
+		for _, dir := range []string{markerDir, peer} {
+			if err := os.Mkdir(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(markerDir, "marker"), []byte("launcher"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		peerCmd := exec.Command("unshare", "--mount", "--propagation", "private", "/bin/sh", "-ec",
+			fmt.Sprintf("mount -t tmpfs none %s; echo peer > %s/marker; exec sleep 600", markerDir, markerDir))
+		if err := peerCmd.Start(); err != nil {
+			t.Fatalf("failed to start the peer: %v", err)
+		}
+		t.Cleanup(func() {
+			peerCmd.Process.Kill()
+			peerCmd.Wait()
+		})
+		procDir := fmt.Sprintf("/proc/%d", peerCmd.Process.Pid)
+		peerMarker := filepath.Join(procDir, "root", markerDir, "marker")
+		for i := 0; ; i++ {
+			if b, err := os.ReadFile(peerMarker); err == nil && string(b) == "peer\n" {
+				break
+			}
+			if i == 100 {
+				t.Fatalf("the peer did not mount its marker")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		bindMount(t, procDir, peer)
+		for _, flag := range []string{"--ro-bind", "--ro-bind-try"} {
+			cmd := exec.Command(specutils.ExePath,
+				"--root", newRunRootDir(t), "bwrap",
+				"--ro-bind", "/", "/",
+				flag, filepath.Join(peer, "root", markerDir), "/opt",
+				"--", "/bin/cat", "/opt/marker")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := testutil.RunCmd(cmd)
+			if strings.Contains(stdout.String(), "launcher") {
+				t.Errorf("%s through a procfs link shows the marker of the launcher", flag)
+			}
+			if err == nil || !strings.Contains(stderr.String(), "procfs link") {
+				t.Errorf("%s through a procfs link: got error %v, stderr %q, want a procfs link error", flag, err, stderr.String())
+			}
+		}
+	})
+
+	t.Run("SearchPermission", func(t *testing.T) {
+		uid, err := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
+		if err != nil || uid == 0 {
+			t.Skipf("SUDO_UID is not set to an unprivileged user: %v", err)
+		}
+		gid, err := strconv.ParseUint(os.Getenv("SUDO_GID"), 10, 32)
+		if err != nil {
+			t.Skipf("SUDO_GID is not set: %v", err)
+		}
+		// The user must be able to search workDir and data, but not locked.
+		workDir, err := os.MkdirTemp("/tmp", "bwrap-search-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(workDir); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.Chmod(workDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for dir, mode := range map[string]os.FileMode{"data": 0755, "locked": 0} {
+			if err := os.Mkdir(filepath.Join(workDir, dir), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, flag := range []string{"--ro-bind", "--ro-bind-try"} {
+			cmd := exec.Command(specutils.ExePath, "bwrap",
+				"--ro-bind", "/", "/",
+				// filepath.Join would remove "locked/..".
+				flag, workDir+"/locked/../data", "/opt",
+				"--", "/bin/true")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := testutil.RunCmd(cmd)
+			if err == nil || !strings.Contains(stderr.String(), "Can't find source path") || !strings.Contains(stderr.String(), "permission denied") {
+				t.Errorf("%s through a directory without search permission: got error %v, stderr %q, want EACCES", flag, err, stderr.String())
+			}
+		}
+	})
+
+	t.Run("SymlinkToRoot", func(t *testing.T) {
+		// nested holds a file under a tmpfs mount. Only the mount of SRC
+		// "/" includes the submounts of the host root. The mount without
+		// submounts shows the file only if nested is on the root mount, so
+		// workDir is in "/".
+		workDir, err := os.MkdirTemp("/", "bwrap-test-")
+		if err != nil {
+			t.Skipf("no directory on the root mount: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(workDir); err != nil {
+				t.Error(err)
+			}
+		})
+		nested := filepath.Join(workDir, "nested")
+		if err := os.Mkdir(nested, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nested, "under"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount("none", nested, "tmpfs", 0, ""); err != nil {
+			t.Fatalf("mount tmpfs at %s: %v", nested, err)
+		}
+		t.Cleanup(func() {
+			if err := unix.Unmount(nested, unix.MNT_DETACH); err != nil {
+				t.Errorf("unmount %s: %v", nested, err)
+			}
+		})
+		if err := os.WriteFile(filepath.Join(nested, "marker"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		rootLink := filepath.Join(workDir, "rootlink")
+		if err := os.Symlink("/", rootLink); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(specutils.ExePath,
+			"--root", newRunRootDir(t), "bwrap",
+			"--ro-bind", "/", "/",
+			"--ro-bind", "/", "/opt",
+			"--ro-bind", rootLink, "/srv",
+			"--", "/bin/sh", "-ec",
+			fmt.Sprintf("test -e /opt%[1]s/marker; test ! -e /opt%[1]s/under; test -e /srv%[1]s/under; test ! -e /srv%[1]s/marker", nested))
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := testutil.RunCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+	})
 }
 
 func TestUserAndGroup(t *testing.T) {

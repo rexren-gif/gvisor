@@ -95,6 +95,13 @@ type bwrapConfig struct {
 	hasArgv0    bool
 	nextPerms   *uint32
 
+	// args is the bwrap command line.
+	args []string
+	// makeDir, if set, applies a --dir that a bind mount backs on the host
+	// when the parser reads that flag. It is nil for the first parse, which
+	// makes no host changes.
+	makeDir func(HostDir) error
+
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
@@ -121,32 +128,97 @@ func defaultMounts() []sandbox.Mount {
 	}
 }
 
-// newMount creates a mount for the sandbox bindings.
-func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, readOnly bool) (sandbox.Mount, error) {
+// newMount creates a mount of a type that has no host source, such as tmpfs
+// or proc. newBindMount creates bind mounts.
+func (c *bwrapConfig) newMount(dst string, mountType sandbox.MountType) (sandbox.Mount, error) {
 	if dst == "" {
 		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
-	dst = filepath.Clean(dst)
-	if mountType != sandbox.MountTypeBind {
-		return sandbox.Mount{Type: mountType, Destination: dst}, nil
-	}
-	absSrc, err := filepath.Abs(src)
-	if err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't get absolute path for source path %v: %v", src, err)
-	}
-	if _, err := os.Stat(src); err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't find source path %v: %v", absSrc, err)
+	return sandbox.Mount{Type: mountType, Destination: filepath.Clean(dst)}, nil
+}
+
+// newBindMount creates a bind mount for the sandbox bindings. source is the
+// host path from bindSource. hostRoot reports whether SRC, as given on the
+// command line, is the host root. Only then does the mount include the
+// submounts of source, with rbind, rprivate, nosuid and nodev.
+func (c *bwrapConfig) newBindMount(source, dst string, readOnly, hostRoot bool) (sandbox.Mount, error) {
+	if dst == "" {
+		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
 	m := sandbox.Mount{
 		Type:        sandbox.MountTypeBind,
-		Source:      absSrc,
-		Destination: dst,
+		Source:      source,
+		Destination: filepath.Clean(dst),
 		ReadOnly:    readOnly,
 	}
-	if absSrc == "/" {
+	if hostRoot {
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// bindSource looks up the bind mount source src and returns its host path,
+// which has no symlinks, "." or "..". The kernel does the lookup from the
+// working directory, so symlinks, ".." and search permissions apply as for
+// any other path. RESOLVE_NO_MAGICLINKS makes the lookup fail with ELOOP at
+// a procfs link to a kernel object, such as /proc/PID/root. The kernel
+// follows such a link to the object, which can be in a different mount
+// namespace, and no host path names that object. The error wraps the error
+// of the lookup, so only a missing src gives ENOENT.
+//
+// The result shows the host filesystem at the time of the call. The mount
+// looks up the result path again, so a later change, such as a rename of a
+// directory in the result, can change the directory at the result path.
+func bindSource(src string) (string, error) {
+	// An empty SRC more likely comes from an unset variable than from a
+	// request for the host root, so it fails for every bind flag.
+	if src == "" {
+		return "", fmt.Errorf("bwrap: source path is empty")
+	}
+	how := &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_MAGICLINKS,
+	}
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Openat2(unix.AT_FDCWD, src, how)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err == unix.ELOOP {
+		return "", fmt.Errorf("bwrap: Can't find source path %v: %w (a symlink loop, or a procfs link to a kernel object, such as /proc/PID/root)", src, err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("bwrap: Can't find source path %v: %w", src, err)
+	}
+	defer unix.Close(fd)
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %v", src, err)
+	}
+	// The path from the kernel does not always name the file. Examples are a
+	// deleted file, for which the path ends in " (deleted)", and a file in a
+	// mount that is not below the root of this process. An O_PATH lookup
+	// does not start an automount at the last component, so the check does
+	// not start one either.
+	var fdStat, pathStat unix.Stat_t
+	if err := unix.Fstat(fd, &fdStat); err != nil {
+		return "", fmt.Errorf("bwrap: Can't stat source path %v: %v", src, err)
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q is not an absolute path", src, path)
+	}
+	if err := unix.Fstatat(unix.AT_FDCWD, path, &pathStat, unix.AT_NO_AUTOMOUNT); err != nil {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q does not name the source: %v", src, path, err)
+	}
+	if pathStat.Dev != fdStat.Dev || pathStat.Ino != fdStat.Ino {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q does not name the source", src, path)
+	}
+	return path, nil
 }
 
 // getRootMount returns the root mount if it exists.
@@ -199,7 +271,9 @@ func (c *bwrapConfig) mapCWD() (string, error) {
 	if c.Chdir != "" {
 		cwd = c.Chdir
 	} else {
-		hostCWD, err := os.Getwd()
+		// Bind mount sources have no symlinks, and neither does the path
+		// from getcwd(2).
+		hostCWD, err := unix.Getwd()
 		if err != nil {
 			return "", fmt.Errorf("failed to get current working directory: %v", err)
 		}
@@ -292,7 +366,7 @@ func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
 	}
 }
 
-// prepareSandbox validates the sandbox options before creating host directories.
+// prepareSandbox validates the sandbox options before it makes host changes.
 func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	if c.UID != -1 && !c.UnshareUser {
 		return nil, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
@@ -301,6 +375,47 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 		return nil, fmt.Errorf("bwrap: Specifying --gid requires --unshare-user")
 	}
 
+	var namespaces []specs.LinuxNamespace
+	var userOpts []sandbox.Option
+	// Leave ownership unchanged without a user namespace. Otherwise the mapped
+	// user must own new host directories so it can enter them even with mode 0700.
+	dirUID, dirGID := -1, -1
+	if c.UnshareUser {
+		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
+		if err != nil {
+			return nil, err
+		}
+		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
+		if err != nil {
+			return nil, err
+		}
+		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
+		userOpts = c.userNamespace(sudoUID, sudoGID)
+		dirUID, dirGID = int(sudoUID), int(sudoGID)
+	}
+
+	caps := specutils.AllCapabilities()
+	for _, capOp := range c.CapOps {
+		normCap, err := normalizeCap(capOp.Cap)
+		if err != nil {
+			return nil, err
+		}
+		switch capOp.Type {
+		case CapOpAdd:
+			addCapability(caps, normCap)
+		case CapOpDrop:
+			dropCapability(caps, normCap)
+		}
+	}
+
+	// Check the working directory before the host changes. setupHost can
+	// change the mounts, so mapCWD runs again after it.
+	if _, err := c.mapCWD(); err != nil {
+		return nil, fmt.Errorf("failed to map current working directory: %v", err)
+	}
+	if err := c.setupHost(dirUID, dirGID); err != nil {
+		return nil, err
+	}
 	cwd, err := c.mapCWD()
 	if err != nil {
 		return nil, fmt.Errorf("failed to map current working directory: %v", err)
@@ -341,63 +456,40 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	mounts = append(mounts, defaultMounts()...)
 	mounts = append(mounts, c.Mounts...)
 	opts = append(opts, sandbox.WithMount(mounts...))
-
-	var namespaces []specs.LinuxNamespace
-	// Leave ownership unchanged without a user namespace. Otherwise the mapped
-	// user must own new host directories so it can enter them even with mode 0700.
-	dirUID, dirGID := -1, -1
-	if c.UnshareUser {
-		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
-		if err != nil {
-			return nil, err
-		}
-		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
-		if err != nil {
-			return nil, err
-		}
-		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
-		opts = append(opts, c.userNamespace(sudoUID, sudoGID)...)
-		dirUID, dirGID = int(sudoUID), int(sudoGID)
-	}
+	opts = append(opts, userOpts...)
 	opts = append(opts, sandbox.WithNamespaces(namespaces...))
-
-	caps := specutils.AllCapabilities()
-	for _, capOp := range c.CapOps {
-		normCap, err := normalizeCap(capOp.Cap)
-		if err != nil {
-			return nil, err
-		}
-		switch capOp.Type {
-		case CapOpAdd:
-			addCapability(caps, normCap)
-		case CapOpDrop:
-			dropCapability(caps, normCap)
-		}
-	}
 	opts = append(opts, sandbox.WithCapabilities(caps))
-
-	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
-		return nil, err
-	}
 	return opts, nil
 }
 
-// makeHostDirs applies every --dir that a bind mount backs, as bubblewrap's
-// --dir would inside the sandbox: an existing directory is left as it
-// is, a missing one is created along with its parents, and a missing one
-// under a read-only bind fails with EROFS. The directories outlive the
-// sandbox, as they do with bubblewrap.
-func (c *bwrapConfig) makeHostDirs(uid, gid int) error {
-	for _, d := range c.HostDirs {
-		if err := d.make(uid, gid); err != nil {
-			return fmt.Errorf("bwrap: Can't mkdir %s: %v", d.Dest, err)
-		}
+// setupHost makes the host changes that the command line asks for. The
+// first parse makes no host changes, so that a command line that fails the
+// first parse, or that has --version, leaves the host as it is. The changes
+// occur in command-line order: setupHost parses the command line again, and
+// creates the host directories of each --dir when it reads that flag. Thus
+// a -try bind looks up SRC after each earlier --dir has run, and the flags
+// after it use the result. If this parse fails, the directories that it
+// created stay on the host. uid:gid owns the new directories. c must come
+// from parseBwrapArgs.
+func (c *bwrapConfig) setupHost(uid, gid int) error {
+	// Without host directories, the command line makes no host changes, and
+	// the first parse gives the result.
+	if len(c.HostDirs) == 0 {
+		return nil
 	}
+	h, err := parseArgs(c.args, func(d HostDir) error { return d.make(uid, gid) })
+	if err != nil {
+		return err
+	}
+	h.runscConfig, h.makeDir = c.runscConfig, nil
+	*c = *h
 	return nil
 }
 
-// make creates d on the host unless it already exists. Every directory it
-// creates is handed to uid:gid.
+// make applies the --dir d on the host: an existing directory is left as it
+// is, a missing one is created along with its parents, and a missing one
+// under a read-only bind fails with EROFS. The directories outlive the
+// sandbox. Every directory that make creates is handed to uid:gid.
 func (d HostDir) make(uid, gid int) error {
 	if info, err := os.Stat(d.Path); err == nil {
 		if !info.IsDir() {

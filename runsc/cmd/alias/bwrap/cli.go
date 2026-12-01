@@ -17,6 +17,7 @@ package bwrap
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +63,7 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagSize          = "size"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
@@ -94,6 +96,7 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	size          string
 }
 
 // Name implements subcommands.Command.Name.
@@ -140,6 +143,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.size, flagSize, "", "Limit the tmpfs that the next --tmpfs creates to BYTES")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -166,6 +170,12 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 	var err error
 	for i := 0; i < len(bwrapArgs); {
 		arg := bwrapArgs[i]
+
+		// --size only modifies the --tmpfs that follows it. --perms may sit
+		// between them.
+		if cfg.nextSize != 0 && (!strings.HasPrefix(arg, "--") || !acceptsSize(strings.TrimPrefix(arg, "--"))) {
+			return nil, fmt.Errorf("bwrap: --%s must come right before --%s", flagSize, flagTmpfs)
+		}
 
 		// --perms only modifies the operation that immediately follows it.
 		if cfg.nextPerms != nil && (!strings.HasPrefix(arg, "--") || !acceptsPerms(strings.TrimPrefix(arg, "--"))) {
@@ -237,6 +247,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagSize:
+			i, err = cfg.parseSize(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -317,6 +329,7 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 		return i, err
 	}
 	mnt.Mode = c.takePerms()
+	mnt.Size = c.takeSize()
 	c.Mounts = append(c.Mounts, mnt)
 	return i + 2, nil
 }
@@ -581,11 +594,51 @@ func (c *bwrapConfig) parsePerms(args []string, i int) (int, error) {
 	return i + 2, nil
 }
 
-// acceptsPerms reports whether the flag consumes a pending --perms value.
-// --perms itself is included so that repeating it reports its own error.
+// acceptsPerms reports whether the flag may follow a pending --perms value.
+// --tmpfs and --dir consume the value. --size may sit between --perms and
+// --tmpfs. --perms itself is included so that repeating it reports its own
+// error.
 //
 // TODO: b/508701483 - bubblewrap also accepts --perms before --file, --bind-data
 // and --ro-bind-data. Add them here as they are implemented.
 func acceptsPerms(flagName string) bool {
-	return flagName == flagTmpfs || flagName == flagDir || flagName == flagPerms
+	return flagName == flagTmpfs || flagName == flagDir || flagName == flagPerms || flagName == flagSize
+}
+
+// parseSize handles --size BYTES. It sets the size limit of the tmpfs that the
+// next --tmpfs creates. The Sentry rounds the limit up to whole pages.
+//
+// BYTES is an integer in C notation. It can be decimal, or hexadecimal with a
+// "0x" prefix, octal with a "0" prefix, or binary with a "0b" prefix.
+// strconv.ParseUint with base 0 reads all of these forms. It also reads the
+// "0o" prefix and "_" digit separators of Go, so parseSize rejects them first.
+// parseSize also rejects values above math.MaxInt64.
+func (c *bwrapConfig) parseSize(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagSize)
+	}
+	if c.nextSize != 0 {
+		return i, fmt.Errorf("bwrap: --%s appears more than once before one --%s", flagSize, flagTmpfs)
+	}
+	val := args[i+1]
+	lower := strings.ToLower(val)
+	if strings.Contains(val, "_") || strings.HasPrefix(lower, "0o") {
+		return i, fmt.Errorf("bwrap: --%s value %q is not a positive byte count", flagSize, val)
+	}
+	size, err := strconv.ParseUint(val, 0, 64)
+	switch {
+	case err != nil || size == 0:
+		return i, fmt.Errorf("bwrap: --%s value %q is not a positive byte count", flagSize, val)
+	case size > math.MaxInt64:
+		return i, fmt.Errorf("bwrap: --%s value %q is larger than the maximum of %d bytes", flagSize, val, int64(math.MaxInt64))
+	}
+	c.nextSize = size
+	return i + 2, nil
+}
+
+// acceptsSize reports whether the flag may follow a pending --size value.
+// --tmpfs consumes the value. --perms may sit between --size and --tmpfs.
+// --size itself is included so that repeating it reports its own error.
+func acceptsSize(flagName string) bool {
+	return flagName == flagTmpfs || flagName == flagPerms || flagName == flagSize
 }

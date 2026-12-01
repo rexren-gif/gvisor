@@ -16,6 +16,7 @@ package bwrap
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -920,6 +921,214 @@ func TestParseFlags(t *testing.T) {
 			args:        []string{"--perms", "0700", "--ro-bind", "/", "/", "--", "bash"},
 			errContains: "--perms must be followed by",
 		},
+		{
+			name: "SizeTmpfs",
+			args: []string{"--size", "1048576", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 1048576}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// The Sentry rounds the limit up to a whole page, so the parser
+			// keeps the value as given.
+			name: "SizeNotPageAligned",
+			args: []string{"--size", "1000", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 1000}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeHex",
+			args: []string{"--size", "0x100000", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 1048576}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeOctal",
+			args: []string{"--size", "010000000", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 2097152}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeBinary",
+			args: []string{"--size", "0b1000000000000", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 4096}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeUpperCaseHex",
+			args: []string{"--size", "0X1000", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: 4096}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeMax",
+			args: []string{"--size", "9223372036854775807", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Size: math.MaxInt64}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "SizeThenPerms",
+			args: []string{"--size", "4096", "--perms", "0700", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Mode: permsPtr(0700), Size: 4096}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "PermsThenSize",
+			args: []string{"--perms", "0700", "--size", "4096", "--tmpfs", "/foo", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Mode: permsPtr(0700), Size: 4096}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// --size is consumed by the --tmpfs that follows it, so /b keeps the
+			// default size limit.
+			name: "SizeDoesNotApplyToNextTmpfs",
+			args: []string{"--size", "4096", "--tmpfs", "/a", "--tmpfs", "/b", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeTmpfs, Destination: "/a", Size: 4096},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/b"},
+				},
+			},
+		},
+		{
+			name:        "MissingSizeArg",
+			args:        []string{"--size"},
+			errContains: "--size takes 1 argument",
+		},
+		{
+			name:        "DuplicateSize",
+			args:        []string{"--size", "4096", "--size", "8192", "--tmpfs", "/foo", "bash"},
+			errContains: "--size appears more than once",
+		},
+		{
+			name:        "DuplicateSizeAroundPerms",
+			args:        []string{"--size", "4096", "--perms", "0700", "--size", "8192", "--tmpfs", "/foo", "bash"},
+			errContains: "--size appears more than once",
+		},
+		{
+			name:        "DuplicatePermsAroundSize",
+			args:        []string{"--perms", "0700", "--size", "4096", "--perms", "0700", "--tmpfs", "/foo", "bash"},
+			errContains: "--perms given twice",
+		},
+		{
+			name:        "SizeBeforeDir",
+			args:        []string{"--size", "4096", "--dir", "/foo", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeAndPermsBeforeDir",
+			args:        []string{"--perms", "0700", "--size", "4096", "--dir", "/foo", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeAndPermsBeforeDirOtherOrder",
+			args:        []string{"--size", "4096", "--perms", "0700", "--dir", "/foo", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeBeforeUnknownOption",
+			args:        []string{"--size", "4096", "--bogus", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeBeforeBind",
+			args:        []string{"--size", "4096", "--bind", "/", "/foo", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeBeforeCommand",
+			args:        []string{"--size", "4096", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeBeforeSeparator",
+			args:        []string{"--size", "4096", "--", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeWithoutCommand",
+			args:        []string{"--size", "4096"},
+			errContains: "no command specified",
+		},
+		{
+			name:        "SizeWithoutTmpfsDest",
+			args:        []string{"--size", "4096", "--tmpfs"},
+			errContains: "--tmpfs takes 1 argument",
+		},
+		{
+			name:        "SizeTooLarge",
+			args:        []string{"--size", "9223372036854775808", "--tmpfs", "/foo", "bash"},
+			errContains: "is larger than the maximum",
+		},
+		{
+			name:        "SizeMaxUint64",
+			args:        []string{"--size", "18446744073709551615", "--tmpfs", "/foo", "bash"},
+			errContains: "is larger than the maximum",
+		},
+		{
+			// A value that does not fit in 64 bits is not a valid number.
+			name:        "SizeAboveUint64",
+			args:        []string{"--size", "99999999999999999999", "--tmpfs", "/foo", "bash"},
+			errContains: "is not a positive byte count",
+		},
+		{
+			name:        "PermsAndSizeBeforeSeparator",
+			args:        []string{"--perms", "0700", "--size", "4096", "--", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
+		{
+			name:        "SizeAndPermsBeforeCommand",
+			args:        []string{"--size", "4096", "--perms", "0700", "bash"},
+			errContains: "--size must come right before --tmpfs",
+		},
 	}
 
 	for _, tc := range tests {
@@ -941,6 +1150,26 @@ func TestParseFlags(t *testing.T) {
 
 			if diff := cmp.Diff(cfg, tc.wantCfg, cmpopts.IgnoreUnexported(bwrapConfig{})); diff != "" {
 				t.Errorf("bwrapConfig mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestParseSizeInvalid checks that --size rejects values that are not a
+// positive integer in C notation.
+func TestParseSizeInvalid(t *testing.T) {
+	for _, val := range []string{
+		"0", "00", "0x0", "-0", "-1", "+1",
+		"abc", "1k", "1M", "1e3", "1.5", " 1", "1 ", "",
+		"0x", "0b", "-0x1", "08", "0o10", "0O10", "1_000", "0x_10",
+	} {
+		t.Run(strconv.Quote(val), func(t *testing.T) {
+			_, err := parseBwrapArgs([]string{"--size", val, "--tmpfs", "/foo", "bash"})
+			if err == nil {
+				t.Fatalf("got nil, want error for --size %q", val)
+			}
+			if want := "is not a positive byte count"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("got error %v, want error containing %q", err, want)
 			}
 		})
 	}

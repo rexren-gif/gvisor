@@ -669,6 +669,128 @@ func TestPerms(t *testing.T) {
 	}
 }
 
+func TestSize(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// limit is a shell function that prints the size limit of the filesystem
+	// at its argument in bytes.
+	const limit = `limit() { echo $(( $(stat -f -c %b "$1") * $(stat -f -c %S "$1") )); }; `
+	// The Sentry rounds a size limit up to whole pages. Rows that expect an
+	// exact byte count use multiples of 64 KiB, so the result does not change
+	// on hosts with larger pages.
+	pageSize := os.Getpagesize()
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		// wantOutput is the exact output, after trimming spaces.
+		wantOutput string
+	}{
+		{
+			name: "SizeLimitsTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "1048576", "--tmpfs", "/foo",
+				"--",
+				"/bin/sh", "-c", limit + "limit /foo",
+			},
+			wantOutput: "1048576",
+		},
+		{
+			// A write past the limit fails with ENOSPC, and the file keeps
+			// the bytes that fit.
+			name: "WritePastSizeFails",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "1048576", "--tmpfs", "/foo",
+				"--",
+				"/bin/sh", "-c", "dd if=/dev/zero of=/foo/f bs=4096 count=512 2>&1 | grep -o 'No space left on device'; stat -c %s /foo/f",
+			},
+			wantOutput: "No space left on device\n1048576",
+		},
+		{
+			name: "SizeRoundsUpToPage",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "1000", "--tmpfs", "/foo",
+				"--",
+				"/bin/sh", "-c", limit + "limit /foo",
+			},
+			wantOutput: fmt.Sprint(pageSize),
+		},
+		{
+			// A sized tmpfs at /tmp covers the default /tmp mount.
+			name: "SizeOnTmp",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "131072", "--tmpfs", "/tmp",
+				"--",
+				"/bin/sh", "-c", limit + "limit /tmp",
+			},
+			wantOutput: "131072",
+		},
+		{
+			name: "SizeAndPerms",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "131072", "--perms", "0700", "--tmpfs", "/a",
+				"--perms", "0500", "--size", "196608", "--tmpfs", "/b",
+				"--",
+				"/bin/sh", "-c", limit + "echo $(stat -c %a /a) $(limit /a) $(stat -c %a /b) $(limit /b)",
+			},
+			wantOutput: "700 131072 500 196608",
+		},
+		{
+			// --size is consumed by the --tmpfs that follows it, so /b keeps
+			// the default size limit, which is far larger than one page.
+			name: "SizeDoesNotApplyToNextTmpfs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--size", "4096", "--tmpfs", "/a",
+				"--tmpfs", "/b",
+				"--",
+				"/bin/sh", "-c", "echo $(stat -f -c %b /a) $(test $(stat -f -c %b /b) -gt 1 && echo big)",
+			},
+			wantOutput: "1 big",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			if output := strings.TrimSpace(stdout.String()); output != tc.wantOutput {
+				t.Errorf("output = %q, want %q", output, tc.wantOutput)
+			}
+		})
+	}
+}
+
 func TestDir(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)

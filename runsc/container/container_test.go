@@ -2480,6 +2480,23 @@ func TestMountNewDir(t *testing.T) {
 	}
 }
 
+// TestMqueueMount checks that an OCI mount of type mqueue mounts the POSIX
+// message queue filesystem. Docker and containerd add this mount at
+// /dev/mqueue by default.
+func TestMqueueMount(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/sh", "-c", `grep -q " /dev/mqueue .* - mqueue " /proc/self/mountinfo`)
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/dev/mqueue",
+		Type:        "mqueue",
+		Source:      "mqueue",
+		Options:     []string{"nosuid", "noexec", "nodev"},
+	})
+	conf := testutil.TestConfig(t)
+	if err := run(spec, conf); err != nil {
+		t.Fatalf("error running sandbox: %v", err)
+	}
+}
+
 // TestInodeNumbers checks that files on bind mounts report their host inode
 // numbers.
 func TestInodeNumbers(t *testing.T) {

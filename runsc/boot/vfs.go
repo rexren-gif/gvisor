@@ -1188,6 +1188,10 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 	case dev.Name, devtmpfs.Name, cgroup2fs.Name:
 		// Nothing to do.
 
+	case mqfs.Name:
+		// mqfs takes no data. It shows the queues of the IPC namespace in the
+		// mount context, which is the IPC namespace of the container processes.
+
 	case sentryapi.Nonefs:
 		fsName = sys.Name
 

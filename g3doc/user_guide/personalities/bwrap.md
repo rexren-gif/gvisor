@@ -138,12 +138,20 @@ application itself sits in a host namespace.
 | `--new-session` | None | No-op. The flag exists to block `TIOCSTI` input injection into the host terminal, and the Sentry leaves `TIOCSTI` unimplemented. | No-op. The protection it asks for is already in place. |
 | `--die-with-parent` | None | No-op. The sandbox init process is a placeholder and the command runs as an exec inside it, so there is no parent-child relationship for `PR_SET_PDEATHSIG` to act on. | Accepted and ignored. Nothing signals the command when `runsc`'s parent dies. |
 | `--as-pid-1` | None | Runs the command as PID 1 of a new PID namespace inside the sandbox. When it exits, every process left in that namespace is killed. Without the flag, the placeholder init process is PID 1. | Does not require `--unshare-pid`, because the sandbox always has its own PID namespace. |
+| `--sync-fd` | `<FD>` | The `runsc bwrap` process keeps host file descriptor `FD` open while the sandbox exists, and closes it after the sandbox exits. A process that holds the other end of a pipe sees that end close at that time: a reader gets end-of-file. `FD` is not visible to the command. If the flag occurs more than once, the last `FD` is used and `runsc` writes a warning. | `runsc` refuses an `FD` that is not open, an `FD` that is close-on-exec (`runsc` opened it), the standard streams 0, 1 and 2, and a descriptor that a `runsc` global flag such as `--log-fd` uses. |
+| `--lock-file` | `<DEST>` | The `runsc bwrap` process takes a shared lock on the host file behind sandbox path `DEST` before the command runs, and releases it after the sandbox exits. Host processes see a read lock: `fcntl(2)` `F_GETLK` reports it, and a request for a write lock through `fcntl(2)` or `lockf(3)` fails or waits. `lockf(3)` `F_TEST` does not report it, and `flock(2)` locks do not interact with it. `DEST` is resolved when all mounts are in place, and a relative `DEST` starts at the sandbox working directory. The flag can occur more than once. A missing `DEST` fails with `Can't open lock file`, and the file is not created. If a host process holds a write lock on the file, the run fails at once. If the lock fails, the command does not run. | A bind mount must back `DEST`. A `DEST` that only exists in the sandbox, for example under the default `/tmp`, `/dev` or `/proc`, or under a `--tmpfs`, is refused. `DEST` must be a regular file or a directory. Symbolic links below the bind destination resolve with the bind source as the root directory, so they never lead out of the bind source. `runsc` opens the file with its own credentials, so under `sudo` it can lock a file that the user cannot read. The lock is an open file description lock, so `F_GETLK` reports PID `-1` for it. |
 
 <!-- mdformat on -->
 
 > **WARNING:** `--die-with-parent` carries no cleanup guarantee here. `runsc`
 > tears the sandbox down when it exits normally, but a `runsc` killed with
 > `SIGKILL` leaves the sandbox running.
+
+> **NOTE:** `--sync-fd` and `--lock-file` follow the life of the `runsc bwrap`
+> process, which destroys the sandbox before it closes the descriptor and
+> releases the locks. If a signal kills `runsc bwrap`, for example `SIGKILL`,
+> or `SIGTERM` before the command starts, the descriptor closes and the locks
+> are released at once, even if the sandbox is still running.
 
 ### Capabilities
 

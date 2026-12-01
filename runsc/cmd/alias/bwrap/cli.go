@@ -62,6 +62,8 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagSyncFD        = "sync-fd"
+	flagLockFile      = "lock-file"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
@@ -94,6 +96,8 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	syncFD        string
+	lockFile      string
 }
 
 // Name implements subcommands.Command.Name.
@@ -140,6 +144,8 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.syncFD, flagSyncFD, "", "Keep host file descriptor FD open while the sandbox exists, then close it")
+	f.StringVar(&c.lockFile, flagLockFile, "", "Hold a shared lock on the host file behind sandbox path DEST while the sandbox exists")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -237,6 +243,10 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagSyncFD:
+			i, err = cfg.parseSyncFD(bwrapArgs, i)
+		case flagLockFile:
+			i, err = cfg.parseLockFile(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -560,6 +570,71 @@ func (c *bwrapConfig) parseArgv0(args []string, i int) (int, error) {
 	}
 	c.Argv0 = args[i+1]
 	c.hasArgv0 = true
+	return i + 2, nil
+}
+
+// parseSyncFD handles --sync-fd FD. If the flag occurs more than once, the
+// last FD is used and a warning is written to stderr.
+func (c *bwrapConfig) parseSyncFD(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagSyncFD)
+	}
+	fd, err := parseSyncFDValue(args[i+1], runscFlagValue)
+	if err != nil {
+		return i, err
+	}
+	if c.hasSyncFD {
+		fmt.Fprintf(os.Stderr, "bwrap: warning: --%s occurs more than once, only fd %d is used\n", flagSyncFD, fd)
+	}
+	c.SyncFD = fd
+	c.hasSyncFD = true
+	return i + 2, nil
+}
+
+// runscFDFlags are the runsc global flags that give runsc a file descriptor.
+// runsc uses these descriptors itself, so --sync-fd must not take them.
+var runscFDFlags = []string{"log-fd", "debug-log-fd", "panic-log-fd", "coverage-fd"}
+
+// runscFlagValue returns the value of the runsc global flag name, or "" if
+// there is no such flag.
+func runscFlagValue(name string) string {
+	f := flag.Lookup(name)
+	if f == nil {
+		return ""
+	}
+	return f.Value.String()
+}
+
+// parseSyncFDValue parses the FD argument of --sync-fd. FD must be a decimal
+// number that fits in an int32. The standard streams 0, 1 and 2 are refused,
+// and so is a descriptor that a flag in runscFDFlags gives to runsc, as
+// flagValue reports it.
+func parseSyncFDValue(s string, flagValue func(name string) string) (int, error) {
+	fd, err := strconv.ParseInt(s, 10, 32)
+	if err != nil || fd < 0 {
+		return 0, fmt.Errorf("bwrap: --%s: %q is not a valid file descriptor", flagSyncFD, s)
+	}
+	if fd <= 2 {
+		return 0, fmt.Errorf("bwrap: --%s: fd %d is a standard stream, use a different file descriptor", flagSyncFD, fd)
+	}
+	for _, name := range runscFDFlags {
+		if v, err := strconv.ParseInt(flagValue(name), 10, 32); err == nil && v == fd {
+			return 0, fmt.Errorf("bwrap: --%s: fd %d is used by runsc --%s", flagSyncFD, fd, name)
+		}
+	}
+	return int(fd), nil
+}
+
+// parseLockFile handles --lock-file DEST. DEST is a path in the sandbox. The
+// lock is on the host file behind it.
+func (c *bwrapConfig) parseLockFile(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagLockFile)
+	}
+	if args[i+1] == "" {
+		return i, fmt.Errorf("bwrap: --%s does not support an empty path", flagLockFile)
+	}
+	c.LockFiles = append(c.LockFiles, args[i+1])
 	return i + 2, nil
 }
 

@@ -15,6 +15,7 @@
 package bwrap
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -1885,6 +1886,467 @@ func TestInfoAndBlockFD(t *testing.T) {
 		}
 		if want := "runsc uses it for --log-fd"; !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	})
+}
+
+// statusReader reads the --json-status-fd documents, one per line.
+type statusReader struct {
+	f *os.File
+	r *bufio.Reader
+}
+
+// next returns the next document, or an error if none comes within timeout.
+// io.EOF means that every process closed the write end.
+func (s *statusReader) next(timeout time.Duration) (map[string]int, error) {
+	if err := s.f.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, err
+	}
+	line, err := s.r.ReadBytes('\n')
+	if err != nil {
+		if err == io.EOF && len(line) > 0 {
+			return nil, fmt.Errorf("document %q has no newline", line)
+		}
+		return nil, err
+	}
+	var doc map[string]int
+	if err := json.Unmarshal(line, &doc); err != nil {
+		return nil, fmt.Errorf("document %q: %v", line, err)
+	}
+	return doc, nil
+}
+
+// startStatus starts `runsc bwrap --json-status-fd 3` with root, the files in
+// extra as fds 4 and up, and bwrapArgs. It returns the command, its stdout,
+// its stderr and the reader of the --json-status-fd pipe.
+func startStatus(t *testing.T, root string, extra []*os.File, bwrapArgs ...string) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer, *statusReader) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	cmd := exec.Command(specutils.ExePath, append([]string{"--root", root, "bwrap", "--json-status-fd", "3"}, bwrapArgs...)...)
+	cmd.ExtraFiles = append([]*os.File{w}, extra...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := testutil.StartCmd(cmd); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	return cmd, &stdout, &stderr, &statusReader{f: r, r: bufio.NewReader(r)}
+}
+
+// checkNoSandbox checks that no container is left in the runsc root
+// directory root.
+func checkNoSandbox(t *testing.T, root string) {
+	t.Helper()
+	out, err := exec.Command(specutils.ExePath, "--root", root, "list", "--quiet").CombinedOutput()
+	if err != nil {
+		t.Fatalf("runsc list failed: %v: %s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "" {
+		t.Errorf("containers left: %q", got)
+	}
+}
+
+// TestJSONStatusFD checks that --json-status-fd reports the sandbox process
+// once the sandbox runs, and then the exit code of the command.
+func TestJSONStatusFD(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// The exit code document has the status that runsc exits with, also
+	// when a signal kills the command.
+	t.Run("ExitCode", func(t *testing.T) {
+		for _, tc := range []struct {
+			script string
+			want   int
+		}{
+			{script: "exit 0", want: 0},
+			{script: "exit 3", want: 3},
+			{script: "kill -TERM $$", want: 128 + int(unix.SIGTERM)},
+		} {
+			t.Run(tc.script, func(t *testing.T) {
+				cmd, _, stderr, status := startStatus(t, newRunRootDir(t), nil, "--ro-bind", "/", "/", "--", "/bin/sh", "-c", tc.script)
+				first, err := status.next(time.Minute)
+				if err != nil {
+					testutil.WaitCmd(cmd)
+					t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+				}
+				if pid, ok := first["child-pid"]; !ok || pid <= 0 || len(first) != 1 {
+					t.Errorf("first document = %v, want only a child-pid", first)
+				}
+				last, err := status.next(time.Minute)
+				if err != nil {
+					t.Errorf("reading the exit code: %v", err)
+				}
+				if want := map[string]int{"exit-code": tc.want}; !cmp.Equal(last, want) {
+					t.Errorf("second document = %v, want %v", last, want)
+				}
+				if doc, err := status.next(time.Minute); err != io.EOF {
+					t.Errorf("after the exit code: %v, %v, want end of file", doc, err)
+				}
+				testutil.WaitCmd(cmd)
+				if got := cmd.ProcessState.ExitCode(); got != tc.want {
+					t.Errorf("exit code = %d, want %d\nStderr: %s", got, tc.want, stderr.String())
+				}
+			})
+		}
+	})
+
+	// The PID document comes while the command waits for --block-fd, and
+	// the exit code only after the command ran.
+	t.Run("BlockFD", func(t *testing.T) {
+		blockReader, blockWriter, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blockWriter.Close()
+		hostDir := t.TempDir()
+		marker := filepath.Join(hostDir, "ran")
+		cmd, _, stderr, status := startStatus(t, newRunRootDir(t), []*os.File{blockReader},
+			"--block-fd", "4", "--ro-bind", "/", "/", "--bind", hostDir, "/mnt", "--", "/bin/touch", "/mnt/ran")
+		blockReader.Close()
+		done := startWait(cmd)
+		first, err := status.next(time.Minute)
+		if err != nil {
+			blockWriter.Close()
+			<-done
+			t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+		}
+		pid := first["child-pid"]
+		if pid <= 0 || pid == cmd.Process.Pid {
+			t.Errorf("child-pid = %d, want the sandbox process, not runsc bwrap (%d)", pid, cmd.Process.Pid)
+		} else if err := checkSandboxProcess(pid); err != nil {
+			t.Errorf("child-pid %d is not the sandbox process: %v", pid, err)
+		}
+		if doc, err := status.next(time.Second); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("before --block-fd was released: %v, %v, want no document", doc, err)
+		}
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("command ran before --block-fd was released: %v", err)
+		}
+		blockWriter.Close()
+		last, err := status.next(time.Minute)
+		if want := map[string]int{"exit-code": 0}; err != nil || !cmp.Equal(last, want) {
+			t.Errorf("second document = %v (err: %v), want %v", last, err, want)
+		}
+		if ok, err := waitCmd(cmd, done, time.Minute); !ok || err != nil {
+			t.Fatalf("runsc bwrap: exited %t, err %v\nStderr: %s", ok, err, stderr.String())
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("command did not run: %v", err)
+		}
+	})
+
+	// --info-fd and --json-status-fd report the same process.
+	t.Run("InfoFD", func(t *testing.T) {
+		infoFile, err := os.CreateTemp(t.TempDir(), "info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer infoFile.Close()
+		cmd, _, stderr, status := startStatus(t, newRunRootDir(t), []*os.File{infoFile}, "--info-fd", "4", "--ro-bind", "/", "/", "--", "/bin/true")
+		first, err := status.next(time.Minute)
+		if err != nil {
+			testutil.WaitCmd(cmd)
+			t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+		}
+		if err := testutil.WaitCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+		data, err := os.ReadFile(infoFile.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var info map[string]int
+		if err := json.Unmarshal(data, &info); err != nil {
+			t.Fatalf("--info-fd has %q: %v", data, err)
+		}
+		if info["child-pid"] != first["child-pid"] {
+			t.Errorf("--info-fd child-pid = %d, --json-status-fd child-pid = %d, want the same", info["child-pid"], first["child-pid"])
+		}
+	})
+
+	// A signal while the command waits for --block-fd stops the sandbox,
+	// and no exit code is written.
+	t.Run("SignalBeforeCommand", func(t *testing.T) {
+		blockReader, blockWriter, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blockWriter.Close()
+		root := newRunRootDir(t)
+		cmd, _, stderr, status := startStatus(t, root, []*os.File{blockReader}, "--block-fd", "4", "--ro-bind", "/", "/", "--", "/bin/true")
+		blockReader.Close()
+		done := startWait(cmd)
+		if _, err := status.next(time.Minute); err != nil {
+			blockWriter.Close()
+			<-done
+			t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+		}
+		if err := cmd.Process.Signal(unix.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := waitCmd(cmd, done, time.Minute); !ok {
+			t.Fatalf("runsc bwrap still runs a minute after SIGTERM")
+		}
+		if got, want := cmd.ProcessState.ExitCode(), 128+int(unix.SIGTERM); got != want {
+			t.Errorf("exit code = %d, want %d", got, want)
+		}
+		if doc, err := status.next(time.Minute); err != io.EOF {
+			t.Errorf("after SIGTERM: %v, %v, want end of file", doc, err)
+		}
+		checkNoSandbox(t, root)
+	})
+
+	// runsc relays a signal to the command, and reports the exit code of
+	// the command that the signal killed.
+	t.Run("SignalToCommand", func(t *testing.T) {
+		hostDir := t.TempDir()
+		marker := filepath.Join(hostDir, "ran")
+		root := newRunRootDir(t)
+		cmd, _, stderr, status := startStatus(t, root, nil, "--ro-bind", "/", "/", "--bind", hostDir, "/mnt", "--", "/bin/sh", "-c", "touch /mnt/ran; exec sleep 60")
+		done := startWait(cmd)
+		deadline := time.Now().Add(time.Minute)
+		for {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				waitCmd(cmd, done, 0)
+				t.Fatalf("command did not start\nStderr: %s", stderr.String())
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// Give sh time to exec sleep.
+		time.Sleep(time.Second)
+		if err := cmd.Process.Signal(unix.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := waitCmd(cmd, done, time.Minute); !ok {
+			t.Fatalf("runsc bwrap still runs a minute after SIGTERM\nStderr: %s", stderr.String())
+		}
+		want := 128 + int(unix.SIGTERM)
+		if got := cmd.ProcessState.ExitCode(); got != want {
+			t.Errorf("exit code = %d, want %d", got, want)
+		}
+		if _, err := status.next(time.Second); err != nil {
+			t.Fatalf("reading the first document: %v", err)
+		}
+		if last, err := status.next(time.Second); err != nil || last["exit-code"] != want {
+			t.Errorf("second document = %v (err: %v), want exit-code %d", last, err, want)
+		}
+		checkNoSandbox(t, root)
+	})
+
+	// If the reader goes away, runsc does not die of SIGPIPE and does not
+	// leave the sandbox behind.
+	t.Run("ReaderClosed", func(t *testing.T) {
+		t.Run("BeforeStart", func(t *testing.T) {
+			hostDir := t.TempDir()
+			root := newRunRootDir(t)
+			cmd, _, stderr, status := startStatus(t, root, nil, "--ro-bind", "/", "/", "--bind", hostDir, "/mnt", "--", "/bin/touch", "/mnt/ran")
+			status.f.Close()
+			testutil.WaitCmd(cmd)
+			// runsc exits with 128 for its own errors.
+			if got := cmd.ProcessState.ExitCode(); got != 128 {
+				t.Errorf("exit code = %d, want 128\nStderr: %s", got, stderr.String())
+			}
+			if want := "failed to write to --json-status-fd"; !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+			}
+			if _, err := os.Stat(filepath.Join(hostDir, "ran")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("command ran: %v", err)
+			}
+			checkNoSandbox(t, root)
+		})
+		t.Run("WhileCommandWaits", func(t *testing.T) {
+			blockReader, blockWriter, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blockWriter.Close()
+			root := newRunRootDir(t)
+			cmd, _, stderr, status := startStatus(t, root, []*os.File{blockReader}, "--block-fd", "4", "--ro-bind", "/", "/", "--", "/bin/sh", "-c", "exit 7")
+			blockReader.Close()
+			if _, err := status.next(time.Minute); err != nil {
+				blockWriter.Close()
+				testutil.WaitCmd(cmd)
+				t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+			}
+			// The command runs only after the reader is gone.
+			status.f.Close()
+			blockWriter.Close()
+			testutil.WaitCmd(cmd)
+			if got := cmd.ProcessState.ExitCode(); got != 7 {
+				t.Errorf("exit code = %d, want 7\nStderr: %s", got, stderr.String())
+			}
+			checkNoSandbox(t, root)
+		})
+		// runsc reports the write error on fd 2, which has no reader.
+		t.Run("Stderr", func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := newRunRootDir(t)
+			cmd := exec.Command(specutils.ExePath, "--root", root, "bwrap", "--json-status-fd", "2", "--ro-bind", "/", "/", "--", "/bin/true")
+			cmd.Stderr = w
+			if err := testutil.StartCmd(cmd); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			r.Close()
+			testutil.WaitCmd(cmd)
+			if got := cmd.ProcessState.ExitCode(); got != 128 {
+				t.Errorf("exit code = %d (%v), want 128", got, cmd.ProcessState)
+			}
+			checkNoSandbox(t, root)
+		})
+	})
+
+	// A command that cannot start inside the sandbox gets exit code 128.
+	t.Run("MissingCommand", func(t *testing.T) {
+		cmd, _, stderr, status := startStatus(t, newRunRootDir(t), nil, "--ro-bind", "/", "/", "--", "/nonexistent")
+		testutil.WaitCmd(cmd)
+		if got := cmd.ProcessState.ExitCode(); got != 128 {
+			t.Errorf("exit code = %d, want 128\nStderr: %s", got, stderr.String())
+		}
+		if _, err := status.next(time.Second); err != nil {
+			t.Fatalf("reading the first document: %v", err)
+		}
+		if last, err := status.next(time.Second); err != nil || !cmp.Equal(last, map[string]int{"exit-code": 128}) {
+			t.Errorf("second document = %v (err: %v), want exit-code 128", last, err)
+		}
+	})
+
+	// The --json-status-fd descriptor does not reach the processes that run
+	// the sandbox and the command.
+	t.Run("NotInherited", func(t *testing.T) {
+		hostDir := t.TempDir()
+		marker := filepath.Join(hostDir, "ran")
+		cmd, _, stderr, status := startStatus(t, newRunRootDir(t), nil, "--ro-bind", "/", "/", "--bind", hostDir, "/mnt", "--", "/bin/sh", "-c", "touch /mnt/ran; exec sleep 3")
+		if _, err := status.next(time.Minute); err != nil {
+			testutil.WaitCmd(cmd)
+			t.Fatalf("reading the first document: %v\nStderr: %s", err, stderr.String())
+		}
+		// Wait until the command runs.
+		deadline := time.Now().Add(time.Minute)
+		for {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				testutil.WaitCmd(cmd)
+				t.Fatalf("command did not start\nStderr: %s", stderr.String())
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		holders := pipeHolders(t, status.f, cmd.Process.Pid)
+		if err := testutil.WaitCmd(cmd); err != nil {
+			t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		}
+		if len(holders) > 0 {
+			t.Errorf("processes %v have the --json-status-fd descriptor, want none", holders)
+		}
+	})
+
+	// A --block-fd on the --json-status-fd descriptor does not hold the
+	// command back. fd 0 is a socket that runsc can read and write, and the
+	// peer never writes to it.
+	t.Run("SameFDAsBlockFD", func(t *testing.T) {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The test's end is non-blocking, which read deadlines need.
+		if err := unix.SetNonblock(fds[0], true); err != nil {
+			t.Fatal(err)
+		}
+		peer := os.NewFile(uintptr(fds[0]), "peer")
+		defer peer.Close()
+		sock := os.NewFile(uintptr(fds[1]), "sock")
+		cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap", "--json-status-fd", "0", "--block-fd", "0", "--ro-bind", "/", "/", "--", "/bin/echo", "ran")
+		cmd.Stdin = sock
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := testutil.StartCmd(cmd); err != nil {
+			t.Fatal(err)
+		}
+		sock.Close()
+		if ok, err := waitCmd(cmd, startWait(cmd), time.Minute); !ok || err != nil {
+			t.Fatalf("runsc bwrap: exited %t, err %v\nStderr: %s", ok, err, stderr.String())
+		}
+		if stdout.String() != "ran\n" {
+			t.Errorf("stdout = %q, want \"ran\\n\"", stdout.String())
+		}
+		status := &statusReader{f: peer, r: bufio.NewReader(peer)}
+		if _, err := status.next(time.Second); err != nil {
+			t.Fatalf("reading the first document: %v", err)
+		}
+		if last, err := status.next(time.Second); err != nil || !cmp.Equal(last, map[string]int{"exit-code": 0}) {
+			t.Errorf("second document = %v (err: %v), want exit-code 0", last, err)
+		}
+	})
+
+	// --json-status-fd 1 gets the documents, and the command gets
+	// /dev/null as stdout.
+	t.Run("Stdout", func(t *testing.T) {
+		cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap", "--json-status-fd", "1", "--ro-bind", "/", "/", "--", "/bin/sh", "-c", "echo ran; exit 2")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		testutil.RunCmd(cmd)
+		if got := cmd.ProcessState.ExitCode(); got != 2 {
+			t.Errorf("exit code = %d, want 2\nStderr: %s", got, stderr.String())
+		}
+		lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], `"child-pid"`) || lines[1] != `{"exit-code":2}` {
+			t.Errorf("stdout = %q, want only the two documents", stdout.String())
+		}
+	})
+
+	t.Run("InvalidFD", func(t *testing.T) {
+		readOnly, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer readOnly.Close()
+		writeOnly, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writeOnly.Close()
+		for _, tc := range []struct {
+			name  string
+			flags []string
+			extra []*os.File
+			want  string
+		}{
+			// runsc opens its own descriptors, fd 3 included, close-on-exec.
+			{name: "NotInherited", flags: []string{"--json-status-fd", "3"}, want: "Invalid --json-status-fd 3"},
+			{name: "ReadOnly", flags: []string{"--json-status-fd", "3"}, extra: []*os.File{readOnly}, want: "failed to write to --json-status-fd"},
+			{name: "SameFDAsInfoFD", flags: []string{"--info-fd", "3", "--json-status-fd", "3"}, extra: []*os.File{writeOnly}, want: "can't share fd 3"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(specutils.ExePath, append(append([]string{"--root", newRunRootDir(t), "bwrap"}, tc.flags...), "--ro-bind", "/", "/", "--", "/bin/true")...)
+				cmd.ExtraFiles = tc.extra
+				var stderr bytes.Buffer
+				cmd.Stderr = &stderr
+				if err := testutil.RunCmd(cmd); err == nil {
+					t.Fatalf("runsc bwrap succeeded")
+				}
+				if got := cmd.ProcessState.ExitCode(); got != 128 {
+					t.Errorf("exit code = %d, want 128", got)
+				}
+				if !strings.Contains(stderr.String(), tc.want) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.want)
+				}
+			})
 		}
 	})
 }

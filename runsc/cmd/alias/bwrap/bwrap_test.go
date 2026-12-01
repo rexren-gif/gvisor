@@ -15,6 +15,7 @@
 package bwrap
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -968,6 +969,34 @@ func TestParseFlags(t *testing.T) {
 			errContains: "--block-fd takes 1 argument",
 		},
 		{
+			name: "JSONStatusFD",
+			args: []string{"--json-status-fd", "5", "--json-status-fd", "4", "--info-fd", "3", "--block-fd", "4", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:          os.Environ(),
+				UID:          -1,
+				GID:          -1,
+				InfoFD:       fdPtr(3),
+				BlockFD:      fdPtr(4),
+				JSONStatusFD: fdPtr(4),
+				Args:         []string{"bash"},
+			},
+		},
+		{
+			name:        "JSONStatusFDSharesInfoFD",
+			args:        []string{"--info-fd", "3", "--json-status-fd", "3", "bash"},
+			errContains: "--info-fd and --json-status-fd can't share fd 3",
+		},
+		{
+			name:        "JSONStatusFDNotANumber",
+			args:        []string{"--json-status-fd", "abc", "bash"},
+			errContains: "Invalid fd: abc",
+		},
+		{
+			name:        "MissingJSONStatusFDArg",
+			args:        []string{"--json-status-fd"},
+			errContains: "--json-status-fd takes 1 argument",
+		},
+		{
 			name:        "MissingDirArg",
 			args:        []string{"--dir"},
 			errContains: "--dir takes 1 argument",
@@ -1247,17 +1276,18 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) {
 	}
 }
 
-// TestParseReplacedFD checks that a repeated --info-fd or --block-fd records
-// the descriptor it replaces, also when it gives the same descriptor again.
+// TestParseReplacedFD checks that a repeated --info-fd, --block-fd or
+// --json-status-fd records the descriptor it replaces, also when it gives the
+// same descriptor again.
 func TestParseReplacedFD(t *testing.T) {
-	cfg, err := parseBwrapArgs([]string{"--info-fd", "3", "--info-fd", "3", "--block-fd", "6", "--block-fd", "4", "bash"})
+	cfg, err := parseBwrapArgs([]string{"--info-fd", "3", "--info-fd", "3", "--block-fd", "6", "--block-fd", "4", "--json-status-fd", "7", "--json-status-fd", "5", "bash"})
 	if err != nil {
 		t.Fatalf("parseBwrapArgs failed: %v", err)
 	}
-	if *cfg.InfoFD != 3 || *cfg.BlockFD != 4 {
-		t.Errorf("InfoFD, BlockFD = %d, %d, want 3, 4", *cfg.InfoFD, *cfg.BlockFD)
+	if *cfg.InfoFD != 3 || *cfg.BlockFD != 4 || *cfg.JSONStatusFD != 5 {
+		t.Errorf("InfoFD, BlockFD, JSONStatusFD = %d, %d, %d, want 3, 4, 5", *cfg.InfoFD, *cfg.BlockFD, *cfg.JSONStatusFD)
 	}
-	if diff := cmp.Diff(cfg.unusedFDs, []int{3, 6}); diff != "" {
+	if diff := cmp.Diff(cfg.unusedFDs, []int{3, 6, 7}); diff != "" {
 		t.Errorf("unusedFDs mismatch (-got +want):\n%s", diff)
 	}
 }
@@ -1382,6 +1412,114 @@ func TestInterruptible(t *testing.T) {
 		})
 		if sig != unix.SIGINT {
 			t.Errorf("interruptible = %v, want %v", sig, unix.SIGINT)
+		}
+	})
+}
+
+// TestWriteStatus checks the --json-status-fd documents that writeStatus
+// writes, and how it fails.
+func TestWriteStatus(t *testing.T) {
+	// pipe returns a pipe, and closes both ends when the test ends.
+	pipe := func(t *testing.T) (int, int) {
+		t.Helper()
+		var p [2]int
+		if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			unix.Close(p[0])
+			unix.Close(p[1])
+		})
+		return p[0], p[1]
+	}
+
+	t.Run("Lines", func(t *testing.T) {
+		r, w := pipe(t)
+		for _, v := range []map[string]int{{"child-pid": 12}, {"exit-code": 143}} {
+			if sig, err := writeStatus(w, v, make(chan os.Signal, 1), true); sig != nil || err != nil {
+				t.Fatalf("writeStatus(%v) = %v, %v, want nil, nil", v, sig, err)
+			}
+		}
+		// writeStatus does not close the descriptor.
+		if _, err := unix.FcntlInt(uintptr(w), unix.F_GETFD, 0); err != nil {
+			t.Errorf("fd %d is not open after writeStatus: %v", w, err)
+		}
+		var b [128]byte
+		n, err := unix.Read(r, b[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(b[:n]), "{\"child-pid\":12}\n{\"exit-code\":143}\n"; got != want {
+			t.Errorf("pipe has %q, want %q", got, want)
+		}
+	})
+	// A pipe without a reader gives an error, not SIGPIPE.
+	t.Run("NoReader", func(t *testing.T) {
+		r, w := pipe(t)
+		unix.Close(r)
+		_, err := writeStatus(w, map[string]int{"exit-code": 0}, make(chan os.Signal, 1), true)
+		if err == nil || !strings.Contains(err.Error(), "failed to write to --json-status-fd") {
+			t.Errorf("writeStatus = %v, want a write error", err)
+		}
+	})
+	// Without signalFirst, a pending signal does not stop a write to a
+	// ready descriptor.
+	t.Run("SignalWhileReady", func(t *testing.T) {
+		r, w := pipe(t)
+		sigCh := make(chan os.Signal, 1)
+		sigCh <- unix.SIGTERM
+		if sig, err := writeStatus(w, map[string]int{"exit-code": 0}, sigCh, false); sig != nil || err != nil {
+			t.Fatalf("writeStatus = %v, %v, want nil, nil", sig, err)
+		}
+		var b [64]byte
+		if n, err := unix.Read(r, b[:]); err != nil || string(b[:n]) != "{\"exit-code\":0}\n" {
+			t.Errorf("pipe has %q (err: %v), want the exit code", b[:n], err)
+		}
+		if sig, err := writeStatus(w, map[string]int{"exit-code": 0}, sigCh, true); sig != unix.SIGTERM || err != nil {
+			t.Errorf("writeStatus with signalFirst = %v, %v, want %v, nil", sig, err, unix.SIGTERM)
+		}
+	})
+	t.Run("ReadOnly", func(t *testing.T) {
+		r, _ := pipe(t)
+		if _, err := writeStatus(r, map[string]int{"exit-code": 0}, make(chan os.Signal, 1), true); err == nil {
+			t.Errorf("writeStatus to the read end of a pipe succeeded")
+		}
+	})
+	// A signal while the pipe is full stops the wait, and nothing is
+	// written.
+	t.Run("SignalWhileFull", func(t *testing.T) {
+		r, w := pipe(t)
+		if err := unix.SetNonblock(w, true); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4096)
+		for {
+			if _, err := unix.Write(w, buf); err == unix.EAGAIN {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		sigCh := make(chan os.Signal, 1)
+		go func() {
+			time.Sleep(2 * pollInterval)
+			sigCh <- unix.SIGTERM
+		}()
+		sig, err := writeStatus(w, map[string]int{"exit-code": 0}, sigCh, false)
+		if sig != unix.SIGTERM || err != nil {
+			t.Fatalf("writeStatus = %v, %v, want %v, nil", sig, err, unix.SIGTERM)
+		}
+		if err := unix.SetNonblock(r, true); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			n, err := unix.Read(r, buf)
+			if err != nil || n == 0 {
+				break
+			}
+			if bytes.Contains(buf[:n], []byte("exit-code")) {
+				t.Fatalf("pipe got the exit code after the signal")
+			}
 		}
 	})
 }

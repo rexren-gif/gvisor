@@ -92,8 +92,14 @@ type bwrapConfig struct {
 	Hostname    string
 	Argv0       string
 	AsPID1      bool
-	hasArgv0    bool
-	nextPerms   *uint32
+	// SyncFD is the host file descriptor from --sync-fd. It is valid only if
+	// hasSyncFD is set.
+	SyncFD int
+	// LockFiles are the sandbox paths from --lock-file, in command-line order.
+	LockFiles []string
+	hasArgv0  bool
+	hasSyncFD bool
+	nextPerms *uint32
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -230,6 +236,33 @@ func (c *bwrapConfig) hostPath(path string) (bind sandbox.Mount, host string, ok
 		return m, filepath.Join(m.Source, rel), true
 	}
 	return sandbox.Mount{}, "", false
+}
+
+// sandboxBind finds the bind mount that backs a sandbox path when every mount
+// is in place, the default mounts included, and the part of path below the
+// bind's destination. The Sentry mounts shorter destinations first, so the
+// covering mount with the longest destination decides. For two mounts at the
+// same destination, this takes the later one, which the command line puts on
+// top. If that mount is not a bind mount, or no mount covers path, the path
+// exists only inside the sandbox and ok is false.
+func (c *bwrapConfig) sandboxBind(path string) (bind sandbox.Mount, rel string, ok bool) {
+	path = filepath.Clean(path)
+	var top sandbox.Mount
+	var topRel string
+	found := false
+	for _, m := range append(defaultMounts(), c.Mounts...) {
+		rel, err := filepath.Rel(m.Destination, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if !found || len(m.Destination) >= len(top.Destination) {
+			top, topRel, found = m, rel, true
+		}
+	}
+	if !found || top.Type != sandbox.MountTypeBind {
+		return sandbox.Mount{}, "", false
+	}
+	return top, topRel, true
 }
 
 // hasMountAtOrBelow reports whether the sandbox already has a directory at
@@ -458,6 +491,15 @@ func mkdir(path string, perms uint32, uid, gid int) error {
 
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
+	// The deferred calls for the sync fd and the locks run in reverse order,
+	// after sb.Close returns: first the locks are released, then the sync fd
+	// is closed.
+	if c.hasSyncFD {
+		if err := takeSyncFD(c.SyncFD); err != nil {
+			return util.Errorf("%v", err)
+		}
+		defer unix.Close(c.SyncFD)
+	}
 	opts, err := c.prepareSandbox()
 	if err != nil {
 		return util.Errorf("%v", err)
@@ -466,6 +508,12 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 	if err := os.Setenv(sandbox.RunscPathEnvVar, specutils.ExePath); err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
+
+	lockFDs, err := c.lockFiles()
+	if err != nil {
+		return util.Errorf("%v", err)
+	}
+	defer closeFDs(lockFDs)
 
 	sb, err := sandbox.New(ctx, opts...)
 	if err != nil {
@@ -498,6 +546,125 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 	}
 	*waitStatus = unix.WaitStatus(res.ExitCode << 8)
 	return subcommands.ExitSuccess
+}
+
+// takeSyncFD makes fd, the --sync-fd descriptor, close-on-exec. Then the
+// runsc processes that create the sandbox and run COMMAND do not inherit it,
+// and only this process holds it. A descriptor that is not open is refused. A descriptor that is already close-on-exec did not come
+// from the caller of runsc, because such a descriptor does not stay open across
+// execve(2). runsc opened it, so it is also refused.
+func takeSyncFD(fd int) error {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		return fmt.Errorf("bwrap: --%s: fd %d: %v", flagSyncFD, fd, err)
+	}
+	if flags&unix.FD_CLOEXEC != 0 {
+		return fmt.Errorf("bwrap: --%s: fd %d is not a file descriptor that runsc got from its caller", flagSyncFD, fd)
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, flags|unix.FD_CLOEXEC); err != nil {
+		return fmt.Errorf("bwrap: --%s: fd %d: %v", flagSyncFD, fd, err)
+	}
+	return nil
+}
+
+// lockFiles takes a shared lock on the host file behind each --lock-file
+// path and returns the descriptors that hold the locks. The locks are on the
+// host, so host processes can see them. A relative path starts at the
+// sandbox working directory. A path that no bind mount backs is refused,
+// because a lock on it would not be visible on the host.
+//
+// The lock is an open file description lock (F_OFD_SETLK) on the whole file.
+// It conflicts with other F_OFD_SETLK, F_SETLK and lockf(3) locks as a POSIX
+// record lock does, but it stays in place when this process closes a
+// different descriptor of the same file. The call does not wait: if a write
+// lock already exists, it fails with EAGAIN.
+func (c *bwrapConfig) lockFiles() ([]int, error) {
+	if len(c.LockFiles) == 0 {
+		return nil, nil
+	}
+	cwd, err := c.mapCWD()
+	if err != nil {
+		return nil, fmt.Errorf("bwrap: %v", err)
+	}
+	var fds []int
+	for _, dest := range c.LockFiles {
+		fd, err := c.lockFile(dest, cwd)
+		if err != nil {
+			closeFDs(fds)
+			return nil, err
+		}
+		fds = append(fds, fd)
+	}
+	return fds, nil
+}
+
+// lockFile locks the host file behind the sandbox path dest, which is
+// relative to cwd if it is not absolute. See lockFiles.
+//
+// The part of dest below the bind's destination resolves with the bind source
+// as the root directory, so a symbolic link cannot lead to a host file outside
+// the bind source. Only a regular file or a directory is opened for reading:
+// the file is first opened with O_PATH, which does not open the file itself,
+// and its type is checked before it is opened again through /proc/self/fd.
+func (c *bwrapConfig) lockFile(dest, cwd string) (int, error) {
+	path := dest
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	bind, rel, ok := c.sandboxBind(path)
+	if !ok {
+		return -1, fmt.Errorf("bwrap: --%s %s: no bind mount backs this path, so host processes cannot see a lock on it", flagLockFile, dest)
+	}
+	pathFD, err := openBeneath(bind.Source, rel)
+	if err != nil {
+		return -1, fmt.Errorf("bwrap: Can't open lock file %s: %v", dest, err)
+	}
+	defer unix.Close(pathFD)
+	var st unix.Stat_t
+	if err := unix.Fstat(pathFD, &st); err != nil {
+		return -1, fmt.Errorf("bwrap: Can't open lock file %s: %v", dest, err)
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+	case unix.S_IFREG:
+		if strings.HasSuffix(dest, "/") {
+			return -1, fmt.Errorf("bwrap: Can't open lock file %s: %v", dest, unix.ENOTDIR)
+		}
+	default:
+		return -1, fmt.Errorf("bwrap: Can't open lock file %s: not a regular file or a directory", dest)
+	}
+	fd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", pathFD), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+	if err != nil {
+		return -1, fmt.Errorf("bwrap: Can't open lock file %s: %v", dest, err)
+	}
+	lk := unix.Flock_t{Type: unix.F_RDLCK, Whence: unix.SEEK_SET}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("bwrap: Can't lock %s: %v", dest, err)
+	}
+	return fd, nil
+}
+
+// openBeneath opens rel below the host path root with O_PATH. Symbolic links
+// in rel resolve with root as the root directory. If rel is ".", it opens
+// root itself, which can be a file.
+func openBeneath(root, rel string) (int, error) {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil || rel == "." {
+		return rootFD, err
+	}
+	defer unix.Close(rootFD)
+	return unix.Openat2(rootFD, rel, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	})
+}
+
+// closeFDs closes every descriptor in fds.
+func closeFDs(fds []int) {
+	for _, fd := range fds {
+		unix.Close(fd)
+	}
 }
 
 // getEnvID returns fallback when the variable is unset. Invalid IDs

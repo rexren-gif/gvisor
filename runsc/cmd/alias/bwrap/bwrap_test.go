@@ -891,6 +891,93 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "SyncFD",
+			args: []string{"--sync-fd", "5", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:       os.Environ(),
+				UID:       -1,
+				GID:       -1,
+				SyncFD:    5,
+				hasSyncFD: true,
+				Args:      []string{"bash"},
+			},
+		},
+		{
+			// The last --sync-fd takes effect.
+			name: "RepeatedSyncFD",
+			args: []string{"--sync-fd", "5", "--sync-fd", "6", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:       os.Environ(),
+				UID:       -1,
+				GID:       -1,
+				SyncFD:    6,
+				hasSyncFD: true,
+				Args:      []string{"bash"},
+			},
+		},
+		{
+			name:        "MissingSyncFDArg",
+			args:        []string{"--sync-fd"},
+			errContains: "--sync-fd takes 1 argument",
+		},
+		{
+			name:        "NonNumericSyncFD",
+			args:        []string{"--sync-fd", "abc", "bash"},
+			errContains: `"abc" is not a valid file descriptor`,
+		},
+		{
+			name:        "TrailingGarbageSyncFD",
+			args:        []string{"--sync-fd", "5x", "bash"},
+			errContains: `"5x" is not a valid file descriptor`,
+		},
+		{
+			name:        "EmptySyncFD",
+			args:        []string{"--sync-fd", "", "bash"},
+			errContains: `"" is not a valid file descriptor`,
+		},
+		{
+			name:        "NegativeSyncFD",
+			args:        []string{"--sync-fd", "-1", "bash"},
+			errContains: `"-1" is not a valid file descriptor`,
+		},
+		{
+			// 4294967301 is 5 when truncated to 32 bits.
+			name:        "OversizedSyncFD",
+			args:        []string{"--sync-fd", "4294967301", "bash"},
+			errContains: `"4294967301" is not a valid file descriptor`,
+		},
+		{
+			name:        "StdinSyncFD",
+			args:        []string{"--sync-fd", "0", "bash"},
+			errContains: "fd 0 is a standard stream",
+		},
+		{
+			name:        "StderrSyncFD",
+			args:        []string{"--sync-fd", "2", "bash"},
+			errContains: "fd 2 is a standard stream",
+		},
+		{
+			name: "LockFile",
+			args: []string{"--lock-file", "/a/lock", "--lock-file", "rel/lock", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:       os.Environ(),
+				UID:       -1,
+				GID:       -1,
+				LockFiles: []string{"/a/lock", "rel/lock"},
+				Args:      []string{"bash"},
+			},
+		},
+		{
+			name:        "MissingLockFileArg",
+			args:        []string{"--lock-file"},
+			errContains: "--lock-file takes 1 argument",
+		},
+		{
+			name:        "EmptyLockFile",
+			args:        []string{"--lock-file", "", "bash"},
+			errContains: "--lock-file does not support an empty path",
+		},
+		{
 			name:        "MissingDirArg",
 			args:        []string{"--dir"},
 			errContains: "--dir takes 1 argument",
@@ -942,6 +1029,9 @@ func TestParseFlags(t *testing.T) {
 			if diff := cmp.Diff(cfg, tc.wantCfg, cmpopts.IgnoreUnexported(bwrapConfig{})); diff != "" {
 				t.Errorf("bwrapConfig mismatch (-got +want):\n%s", diff)
 			}
+			if cfg.hasSyncFD != tc.wantCfg.hasSyncFD {
+				t.Errorf("hasSyncFD = %v, want %v", cfg.hasSyncFD, tc.wantCfg.hasSyncFD)
+			}
 		})
 	}
 }
@@ -987,6 +1077,306 @@ func TestHostPath(t *testing.T) {
 			t.Errorf("hostPath(%q) = %q, readOnly=%v, %v; want %q, readOnly=%v, %v",
 				tc.path, host, bind.ReadOnly, ok, tc.wantHost, tc.wantRO, tc.wantOK)
 		}
+	}
+}
+
+// TestSyncFDRunscFlags checks that --sync-fd refuses a descriptor that a
+// runsc global flag gives to runsc.
+func TestSyncFDRunscFlags(t *testing.T) {
+	for _, name := range runscFDFlags {
+		t.Run(name, func(t *testing.T) {
+			flagValue := func(n string) string {
+				if n == name {
+					return "7"
+				}
+				return "-1"
+			}
+			_, err := parseSyncFDValue("7", flagValue)
+			if want := "fd 7 is used by runsc --" + name; err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("parseSyncFDValue(7) = %v, want error containing %q", err, want)
+			}
+			if fd, err := parseSyncFDValue("8", flagValue); err != nil || fd != 8 {
+				t.Errorf("parseSyncFDValue(8) = %d, %v, want 8, nil", fd, err)
+			}
+		})
+	}
+}
+
+// TestTakeSyncFD checks which descriptors --sync-fd accepts, and that an
+// accepted one becomes close-on-exec.
+func TestTakeSyncFD(t *testing.T) {
+	var p [2]int
+	if err := unix.Pipe2(p[:], 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeFDs(p[:]) })
+	inherited := p[1]
+	if err := takeSyncFD(inherited); err != nil {
+		t.Errorf("takeSyncFD(%d) = %v, want nil", inherited, err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(inherited), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Errorf("fd flags after takeSyncFD = %#x, %v, want FD_CLOEXEC", flags, err)
+	}
+
+	// p[1] is close-on-exec now, as is every descriptor runsc opens itself.
+	if err := takeSyncFD(inherited); err == nil || !strings.Contains(err.Error(), "not a file descriptor that runsc got from its caller") {
+		t.Errorf("takeSyncFD(close-on-exec fd) = %v, want refusal", err)
+	}
+
+	unix.Close(p[0])
+	closed := p[0]
+	p[0] = -1
+	if err := takeSyncFD(closed); err == nil || !strings.Contains(err.Error(), "bad file descriptor") {
+		t.Errorf("takeSyncFD(closed fd) = %v, want EBADF", err)
+	}
+}
+
+// TestSandboxBind checks which mount backs a sandbox path once every mount
+// is in place.
+func TestSandboxBind(t *testing.T) {
+	cfg := &bwrapConfig{Mounts: []sandbox.Mount{
+		{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", ReadOnly: true},
+		{Type: sandbox.MountTypeBind, Source: "/host/data", Destination: "/data/lk"},
+		// The Sentry mounts /data before /data/lk, so /data/lk stays a bind.
+		{Type: sandbox.MountTypeTmpfs, Destination: "/data"},
+		{Type: sandbox.MountTypeBind, Source: "/host/old", Destination: "/old"},
+		{Type: sandbox.MountTypeTmpfs, Destination: "/old"},
+		{Type: sandbox.MountTypeBind, Source: "/host/tmp", Destination: "/var/tmp"},
+	}}
+	tests := []struct {
+		path     string
+		wantHost string
+		wantRO   bool
+		wantOK   bool
+	}{
+		{path: "/usr/lib", wantHost: "/usr/lib", wantRO: true, wantOK: true},
+		{path: "/data/lk/f", wantHost: "/host/data/f", wantOK: true},
+		{path: "/data/lk/../lk/f", wantHost: "/host/data/f", wantOK: true},
+		{path: "/data/f"},
+		// For one destination, the later mount decides.
+		{path: "/old/f"},
+		// The default mounts cover the root bind.
+		{path: "/tmp/f"},
+		{path: "/dev/null"},
+		{path: "/proc/self"},
+		{path: "/var/tmp/f", wantHost: "/host/tmp/f", wantOK: true},
+	}
+	for _, tc := range tests {
+		bind, rel, ok := cfg.sandboxBind(tc.path)
+		host := ""
+		if ok {
+			host = filepath.Join(bind.Source, rel)
+		}
+		if ok != tc.wantOK || host != tc.wantHost || bind.ReadOnly != tc.wantRO {
+			t.Errorf("sandboxBind(%q) = %q, readOnly=%v, %v; want %q, readOnly=%v, %v",
+				tc.path, host, bind.ReadOnly, ok, tc.wantHost, tc.wantRO, tc.wantOK)
+		}
+	}
+
+	// Without a root bind, the root is a tmpfs.
+	noRoot := &bwrapConfig{Mounts: []sandbox.Mount{
+		{Type: sandbox.MountTypeBind, Source: "/host/data", Destination: "/data"},
+	}}
+	if bind, _, ok := noRoot.sandboxBind("/etc/f"); ok {
+		t.Errorf("sandboxBind(/etc/f) without a root bind = %+v, want none", bind)
+	}
+	// A user mount at a default destination covers the default mount.
+	tmpBind := &bwrapConfig{Mounts: []sandbox.Mount{
+		{Type: sandbox.MountTypeBind, Source: "/host/tmp", Destination: "/tmp"},
+	}}
+	if bind, rel, ok := tmpBind.sandboxBind("/tmp/f"); !ok || bind.Source != "/host/tmp" || rel != "f" {
+		t.Errorf("sandboxBind(/tmp/f) with --bind at /tmp = %q, %q, %v; want /host/tmp, f, true", bind.Source, rel, ok)
+	}
+}
+
+// lockOn returns the type of the lock that blocks a write lock on path, or
+// F_UNLCK if there is none. It asks through a new open file description, so it
+// sees the locks that other descriptors of this process hold.
+func lockOn(t *testing.T, path string) int16 {
+	t.Helper()
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: unix.SEEK_SET}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_GETLK, &lk); err != nil {
+		t.Fatal(err)
+	}
+	return lk.Type
+}
+
+// TestLockFiles checks that --lock-file locks the host file behind a sandbox
+// path.
+func TestLockFiles(t *testing.T) {
+	tests := []struct {
+		name string
+		// lockFiles are the --lock-file paths. The host directory src is
+		// bound at /mnt, and the file src/f at /file.
+		lockFiles []string
+		// cwdInSrc makes src the working directory of runsc, so the sandbox
+		// working directory is /mnt. Otherwise it is /.
+		cwdInSrc bool
+		// holdWriteLock makes another open file description hold a write lock
+		// on src/f first.
+		holdWriteLock bool
+		// wantLocked are files, relative to the parent of src, that must be
+		// locked.
+		wantLocked  []string
+		errContains string
+	}{
+		{
+			name:       "Lock",
+			lockFiles:  []string{"/mnt/f"},
+			wantLocked: []string{"src/f"},
+		},
+		{
+			name:       "Several",
+			lockFiles:  []string{"/mnt/f", "/mnt/g"},
+			wantLocked: []string{"src/f", "src/g"},
+		},
+		{
+			name:       "Directory",
+			lockFiles:  []string{"/mnt/d"},
+			wantLocked: []string{"src/d"},
+		},
+		{
+			name:       "FileBind",
+			lockFiles:  []string{"/file"},
+			wantLocked: []string{"src/f"},
+		},
+		{
+			name:       "RelativeToWorkingDir",
+			lockFiles:  []string{"f"},
+			cwdInSrc:   true,
+			wantLocked: []string{"src/f"},
+		},
+		{
+			// An absolute symbolic link resolves below the bind source.
+			name:       "AbsoluteSymlink",
+			lockFiles:  []string{"/mnt/abs"},
+			wantLocked: []string{"src/g"},
+		},
+		{
+			// src/up points to ../outside. The bind source is the root
+			// directory for it, so it is src/outside, which does not exist.
+			name:        "SymlinkOutOfBind",
+			lockFiles:   []string{"/mnt/up"},
+			errContains: "Can't open lock file /mnt/up: no such file or directory",
+		},
+		{
+			name:        "RelativeToRoot",
+			lockFiles:   []string{"f"},
+			errContains: "--lock-file f: no bind mount backs this path",
+		},
+		{
+			name:        "Missing",
+			lockFiles:   []string{"/mnt/f", "/mnt/missing"},
+			errContains: "Can't open lock file /mnt/missing: no such file or directory",
+		},
+		{
+			name:        "TrailingSlashOnFile",
+			lockFiles:   []string{"/mnt/f/"},
+			errContains: "Can't open lock file /mnt/f/: not a directory",
+		},
+		{
+			name:        "FIFO",
+			lockFiles:   []string{"/mnt/fifo"},
+			errContains: "Can't open lock file /mnt/fifo: not a regular file or a directory",
+		},
+		{
+			name:        "NotOnBind",
+			lockFiles:   []string{"/tmp/f"},
+			errContains: "--lock-file /tmp/f: no bind mount backs this path",
+		},
+		{
+			name:          "WriteLocked",
+			lockFiles:     []string{"/mnt/f"},
+			holdWriteLock: true,
+			errContains:   "Can't lock /mnt/f: resource temporarily unavailable",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			src := filepath.Join(root, "src")
+			if err := os.Mkdir(src, 0755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"src/f", "src/g", "outside"} {
+				if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(filepath.Join(src, "d"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/g", filepath.Join(src, "abs")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../outside", filepath.Join(src, "up")); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(src, "fifo"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.holdWriteLock {
+				fd, err := unix.Open(filepath.Join(src, "f"), unix.O_RDWR|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fd)
+				lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: unix.SEEK_SET}
+				if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cwdInSrc {
+				t.Chdir(src)
+			} else {
+				t.Chdir(root)
+			}
+			cfg := &bwrapConfig{
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: src, Destination: "/mnt"},
+					{Type: sandbox.MountTypeBind, Source: filepath.Join(src, "f"), Destination: "/file"},
+				},
+				LockFiles: tc.lockFiles,
+			}
+
+			fds, err := cfg.lockFiles()
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("lockFiles() = %v, want error containing %q", err, tc.errContains)
+				}
+				if _, err := os.Stat(filepath.Join(src, "missing")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("lockFiles() created a missing lock file: %v", err)
+				}
+				if got := lockOn(t, filepath.Join(root, "outside")); got != unix.F_UNLCK {
+					t.Errorf("outside has lock type %d, want F_UNLCK", got)
+				}
+				if !tc.holdWriteLock {
+					if got := lockOn(t, filepath.Join(src, "f")); got != unix.F_UNLCK {
+						t.Errorf("src/f has lock type %d after a failed lockFiles(), want F_UNLCK", got)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("lockFiles() = %v, want nil", err)
+			}
+			for _, name := range tc.wantLocked {
+				if got := lockOn(t, filepath.Join(root, name)); got != unix.F_RDLCK {
+					t.Errorf("%s has lock type %d, want F_RDLCK", name, got)
+				}
+			}
+			closeFDs(fds)
+			for _, name := range tc.wantLocked {
+				if got := lockOn(t, filepath.Join(root, name)); got != unix.F_UNLCK {
+					t.Errorf("%s has lock type %d after close, want F_UNLCK", name, got)
+				}
+			}
+		})
 	}
 }
 

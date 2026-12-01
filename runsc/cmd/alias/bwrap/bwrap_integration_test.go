@@ -15,15 +15,19 @@
 package bwrap
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
@@ -1192,6 +1196,347 @@ func TestDev(t *testing.T) {
 
 			if got := strings.TrimSpace(stdout.String()); got != "ok" {
 				t.Errorf("output = %q, want %q", got, "ok")
+			}
+		})
+	}
+}
+
+// hostLockType returns the type of the lock that blocks a write lock on path,
+// or F_UNLCK if there is none.
+func hostLockType(t *testing.T, path string) int16 {
+	t.Helper()
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	lk := unix.Flock_t{Type: unix.F_WRLCK, Whence: unix.SEEK_SET}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_GETLK, &lk); err != nil {
+		t.Fatal(err)
+	}
+	return lk.Type
+}
+
+// pipeHolders returns the processes, other than this one, that have a
+// descriptor open on the pipe with inode ino. It fails if it cannot read the
+// descriptors of a process that still exists.
+func pipeHolders(t *testing.T, ino uint64) []int {
+	t.Helper()
+	want := fmt.Sprintf("pipe:[%d]", ino)
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, p := range procs {
+		pid, err := strconv.Atoi(p.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		fdDir := filepath.Join("/proc", p.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			t.Fatalf("cannot read the descriptors of process %d: %v", pid, err)
+		}
+		for _, fd := range fds {
+			if link, err := os.Readlink(filepath.Join(fdDir, fd.Name())); err == nil && link == want {
+				pids = append(pids, pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+// TestSyncFD checks that only the runsc bwrap process holds the --sync-fd
+// descriptor, that it holds it while COMMAND runs, and that it closes it after
+// COMMAND exits and the --lock-file locks are released.
+func TestSyncFD(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// The sandbox user that SUDO_UID maps to must be able to write here.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "lock")
+	if err := os.WriteFile(lockPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(w.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+
+	// COMMAND reports that it runs, waits for a line on stdin, then leaves a
+	// file on the host.
+	cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap",
+		"--unshare-user",
+		"--ro-bind", "/", "/",
+		"--bind", dir, "/mnt",
+		"--sync-fd", "3",
+		"--lock-file", "/mnt/lock",
+		"--",
+		"/bin/sh", "-c", "echo ready && read line && touch /mnt/done",
+	)
+	// ExtraFiles[0] is fd 3 in runsc.
+	cmd.ExtraFiles = []*os.File{w}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := testutil.StartCmd(cmd); err != nil {
+		t.Fatalf("failed to start runsc bwrap: %v", err)
+	}
+	w.Close()
+	eof := make(chan error, 1)
+	go func() {
+		_, err := io.ReadAll(r)
+		eof <- err
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		stdin.Close()
+		testutil.WaitCmd(cmd)
+		t.Fatalf("COMMAND output = %q, %v, want %q\nStderr: %s", line, err, "ready\n", stderr.String())
+	}
+	if got, want := pipeHolders(t, st.Ino), []int{cmd.Process.Pid}; !slices.Equal(got, want) {
+		t.Errorf("processes holding the sync fd = %v, want only runsc bwrap %v", got, want)
+	}
+	select {
+	case <-eof:
+		t.Errorf("sync pipe closed while COMMAND runs")
+	default:
+	}
+	if _, err := io.WriteString(stdin, "\n"); err != nil {
+		t.Errorf("writing to COMMAND: %v", err)
+	}
+	stdin.Close()
+
+	select {
+	case err := <-eof:
+		if err != nil {
+			t.Errorf("reading the sync pipe: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("sync pipe still open one minute after COMMAND was told to exit\nStderr: %s", stderr.String())
+	}
+	// The descriptor closes only after COMMAND is done, and after the lock is
+	// released.
+	if _, err := os.Stat(filepath.Join(dir, "done")); err != nil {
+		t.Errorf("sync fd closed before COMMAND finished: %v", err)
+	}
+	if got := hostLockType(t, lockPath); got != unix.F_UNLCK {
+		t.Errorf("lock type on %s after the sync fd closed = %d, want F_UNLCK", lockPath, got)
+	}
+	if err := testutil.WaitCmd(cmd); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+}
+
+// TestSyncFDNotOpen checks that runsc refuses a --sync-fd descriptor that is
+// not open, before COMMAND runs.
+func TestSyncFDNotOpen(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap",
+		"--unshare-user",
+		"--ro-bind", "/", "/",
+		"--sync-fd", "100",
+		"--",
+		"/bin/echo", "unreachable",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := testutil.RunCmd(cmd); err == nil {
+		t.Fatalf("runsc bwrap succeeded, want failure\nStdout: %s", stdout.String())
+	}
+	if want := "--sync-fd: fd 100: bad file descriptor"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+	if strings.Contains(stdout.String(), "unreachable") {
+		t.Errorf("COMMAND ran: stdout = %q", stdout.String())
+	}
+}
+
+// TestLockFile checks that a host process sees a read lock on the host file
+// behind --lock-file while COMMAND runs, and no lock afterwards.
+func TestLockFile(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "lock")
+	if err := os.WriteFile(lockPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// COMMAND reports that it runs, then waits for a line on stdin. runsc
+	// runs in dir, and the first bind whose source holds dir maps it to /mnt,
+	// so the sandbox working directory is /mnt and the relative "lock" is
+	// /mnt/lock. The bind that backs it comes later on the command line, which
+	// has no effect because the lock is taken when every mount is in place.
+	cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap",
+		"--unshare-user",
+		"--lock-file", "lock",
+		"--ro-bind", dir, "/mnt",
+		"--ro-bind", "/", "/",
+		"--",
+		"/bin/sh", "-c", "echo ready && read line",
+	)
+	cmd.Dir = dir
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := testutil.StartCmd(cmd); err != nil {
+		t.Fatalf("failed to start runsc bwrap: %v", err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		stdin.Close()
+		testutil.WaitCmd(cmd)
+		t.Fatalf("COMMAND output = %q, %v, want %q\nStderr: %s", line, err, "ready\n", stderr.String())
+	}
+
+	if got := hostLockType(t, lockPath); got != unix.F_RDLCK {
+		t.Errorf("lock type on %s while COMMAND runs = %d, want F_RDLCK", lockPath, got)
+	}
+	// Another reader can still take a shared lock.
+	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk := unix.Flock_t{Type: unix.F_RDLCK, Whence: unix.SEEK_SET}
+	if err := unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLK, &lk); err != nil {
+		t.Errorf("shared lock on %s while COMMAND runs = %v, want nil", lockPath, err)
+	}
+	unix.Close(fd)
+
+	if _, err := io.WriteString(stdin, "\n"); err != nil {
+		t.Errorf("writing to COMMAND: %v", err)
+	}
+	stdin.Close()
+	if err := testutil.WaitCmd(cmd); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+	if got := hostLockType(t, lockPath); got != unix.F_UNLCK {
+		t.Errorf("lock type on %s after runsc bwrap exited = %d, want F_UNLCK", lockPath, got)
+	}
+}
+
+// TestLockFileErrors checks that a --lock-file that runsc cannot lock stops
+// the run before COMMAND runs.
+func TestLockFileErrors(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	const hostDir = "HOST_DIR"
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		wantErr   string
+	}{
+		{
+			name: "Missing",
+			bwrapArgs: []string{
+				"--ro-bind", hostDir, "/mnt",
+				"--lock-file", "/mnt/nofile",
+			},
+			wantErr: "Can't open lock file /mnt/nofile: no such file or directory",
+		},
+		{
+			// runsc gives every sandbox a tmpfs at /tmp.
+			name: "NotOnBind",
+			bwrapArgs: []string{
+				"--lock-file", "/tmp/lock",
+			},
+			wantErr: "--lock-file /tmp/lock: no bind mount backs this path",
+		},
+		{
+			// The tmpfs covers the bind, so /mnt/lock is not the host file.
+			name: "BindCovered",
+			bwrapArgs: []string{
+				"--bind", hostDir, "/mnt",
+				"--tmpfs", "/mnt",
+				"--lock-file", "/mnt/lock",
+			},
+			wantErr: "--lock-file /mnt/lock: no bind mount backs this path",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "lock"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--root", newRunRootDir(t), "bwrap", "--unshare-user", "--ro-bind", "/", "/"}
+			for _, arg := range tc.bwrapArgs {
+				if arg == hostDir {
+					arg = dir
+				}
+				args = append(args, arg)
+			}
+			args = append(args, "--", "/bin/echo", "unreachable")
+			cmd := exec.Command(specutils.ExePath, args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err == nil {
+				t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+			}
+			if strings.Contains(stdout.String(), "unreachable") {
+				t.Errorf("COMMAND ran: stdout = %q", stdout.String())
+			}
+			if _, err := os.Stat(filepath.Join(dir, "nofile")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(nofile) = %v, want %v", err, os.ErrNotExist)
 			}
 		})
 	}

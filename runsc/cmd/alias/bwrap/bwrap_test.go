@@ -16,6 +16,7 @@ package bwrap
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -1167,5 +1169,265 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) {
 	}
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// inheritableFD opens path with flags and returns a descriptor that is not
+// close-on-exec, as a caller of runsc passes it. The descriptor is closed at
+// test cleanup.
+func inheritableFD(t *testing.T, path string, flags int) int {
+	t.Helper()
+	fd, err := unix.Open(path, flags, 0)
+	if err != nil {
+		t.Fatalf("open %q: %v", path, err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
+
+// TestParseBindFD checks the mounts that --bind-fd and --ro-bind-fd produce.
+func TestParseBindFD(t *testing.T) {
+	// The kernel reports the path of a descriptor with symbolic links
+	// resolved.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(tmp, "dir")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(tmp, "file")
+	if err := os.WriteFile(file, []byte("contents"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	fdArg := func(fd int) string { return strconv.Itoa(fd) }
+	bindMount := func(src, dst string, readOnly bool) []sandbox.Mount {
+		return []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: src, Destination: dst, ReadOnly: readOnly}}
+	}
+
+	tests := []struct {
+		name string
+		// args returns the command line. It may open descriptors and change
+		// the files in tmp.
+		args        func(t *testing.T) []string
+		wantMounts  []sandbox.Mount
+		errContains string
+	}{
+		{
+			name: "Dir",
+			args: func(t *testing.T) []string {
+				return []string{"--bind-fd", fdArg(inheritableFD(t, dir, unix.O_RDONLY)), "/mnt", "bash"}
+			},
+			wantMounts: bindMount(dir, "/mnt", false),
+		},
+		{
+			name: "ReadOnlyDir",
+			args: func(t *testing.T) []string {
+				return []string{"--ro-bind-fd", fdArg(inheritableFD(t, dir, unix.O_RDONLY)), "/mnt", "bash"}
+			},
+			wantMounts: bindMount(dir, "/mnt", true),
+		},
+		{
+			name: "OPathDir",
+			args: func(t *testing.T) []string {
+				return []string{"--ro-bind-fd", fdArg(inheritableFD(t, dir, unix.O_PATH)), "/mnt", "bash"}
+			},
+			wantMounts: bindMount(dir, "/mnt", true),
+		},
+		{
+			name: "File",
+			args: func(t *testing.T) []string {
+				return []string{"--bind-fd", fdArg(inheritableFD(t, file, unix.O_RDONLY)), "/mnt/file", "bash"}
+			},
+			wantMounts: bindMount(file, "/mnt/file", false),
+		},
+		{
+			name: "RenamedDir",
+			args: func(t *testing.T) []string {
+				old := filepath.Join(tmp, "old")
+				if err := os.Mkdir(old, 0755); err != nil {
+					t.Fatal(err)
+				}
+				fd := inheritableFD(t, old, unix.O_RDONLY)
+				if err := os.Rename(old, filepath.Join(tmp, "renamed")); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"--bind-fd", fdArg(fd), "/mnt", "bash"}
+			},
+			wantMounts: bindMount(filepath.Join(tmp, "renamed"), "/mnt", false),
+		},
+		{
+			name: "SameFDTwice",
+			args: func(t *testing.T) []string {
+				fd := fdArg(inheritableFD(t, dir, unix.O_RDONLY))
+				return []string{"--bind-fd", fd, "/a", "--ro-bind-fd", fd, "/b", "bash"}
+			},
+			wantMounts: append(bindMount(dir, "/a", false), bindMount(dir, "/b", true)...),
+		},
+		{
+			name: "LeadingBlanksAndPlus",
+			args: func(t *testing.T) []string {
+				fd := fdArg(inheritableFD(t, dir, unix.O_RDONLY))
+				return []string{"--bind-fd", " \t" + fd, "/a", "--bind-fd", "+" + fd, "/b", "bash"}
+			},
+			wantMounts: append(bindMount(dir, "/a", false), bindMount(dir, "/b", false)...),
+		},
+		{
+			name: "DeletedDir",
+			args: func(t *testing.T) []string {
+				gone := filepath.Join(tmp, "gone")
+				if err := os.Mkdir(gone, 0755); err != nil {
+					t.Fatal(err)
+				}
+				fd := inheritableFD(t, gone, unix.O_RDONLY)
+				if err := os.Remove(gone); err != nil {
+					t.Fatal(err)
+				}
+				return []string{"--bind-fd", fdArg(fd), "/mnt", "bash"}
+			},
+			errContains: "no usable host path names the file",
+		},
+		{
+			name: "Pipe",
+			args: func(t *testing.T) []string {
+				var p [2]int
+				if err := unix.Pipe(p[:]); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(p[0]); unix.Close(p[1]) })
+				return []string{"--bind-fd", fdArg(p[0]), "/mnt", "bash"}
+			},
+			errContains: "no usable host path names the file",
+		},
+		{
+			name: "Symlink",
+			args: func(t *testing.T) []string {
+				return []string{"--bind-fd", fdArg(inheritableFD(t, link, unix.O_PATH|unix.O_NOFOLLOW)), "/mnt", "bash"}
+			},
+			errContains: "symbolic link",
+		},
+		{
+			// No process can have an fd this large open.
+			name:        "ClosedFD",
+			args:        func(*testing.T) []string { return []string{"--bind-fd", fdArg(math.MaxInt32), "/mnt", "bash"} },
+			errContains: "bad file descriptor",
+		},
+		{
+			name:        "Stdin",
+			args:        func(*testing.T) []string { return []string{"--bind-fd", "0", "/mnt", "bash"} },
+			errContains: "--bind-fd: fd 0 is a standard stream",
+		},
+		{
+			name:        "Stderr",
+			args:        func(*testing.T) []string { return []string{"--ro-bind-fd", "2", "/mnt", "bash"} },
+			errContains: "--ro-bind-fd: fd 2 is a standard stream",
+		},
+		{
+			name: "CloseOnExecFD",
+			args: func(t *testing.T) []string {
+				f, err := os.Open(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { f.Close() })
+				return []string{"--bind-fd", fdArg(int(f.Fd())), "/mnt", "bash"}
+			},
+			errContains: "runsc did not get it from its caller",
+		},
+		{
+			name: "MissingSource",
+			args: func(t *testing.T) []string {
+				return []string{"--bind-fd", fdArg(inheritableFD(t, dir, unix.O_RDONLY))}
+			},
+			errContains: "--bind-fd takes 2 arguments",
+		},
+		{
+			name: "MissingDest",
+			args: func(t *testing.T) []string {
+				return []string{"--ro-bind-fd", fdArg(inheritableFD(t, dir, unix.O_RDONLY))}
+			},
+			errContains: "--ro-bind-fd takes 2 arguments",
+		},
+		{
+			name:        "NotANumber",
+			args:        func(*testing.T) []string { return []string{"--bind-fd", "x", "/mnt", "bash"} },
+			errContains: `--bind-fd: "x" is not a valid file descriptor`,
+		},
+		{
+			name:        "TrailingGarbage",
+			args:        func(*testing.T) []string { return []string{"--bind-fd", "3x", "/mnt", "bash"} },
+			errContains: `"3x" is not a valid file descriptor`,
+		},
+		{
+			name:        "Negative",
+			args:        func(*testing.T) []string { return []string{"--ro-bind-fd", "-1", "/mnt", "bash"} },
+			errContains: `--ro-bind-fd: "-1" is not a valid file descriptor`,
+		},
+		{
+			name:        "TooLarge",
+			args:        func(*testing.T) []string { return []string{"--bind-fd", "4294967296", "/mnt", "bash"} },
+			errContains: "is not a valid file descriptor",
+		},
+		{
+			name: "EmptyDest",
+			args: func(t *testing.T) []string {
+				return []string{"--bind-fd", fdArg(inheritableFD(t, dir, unix.O_RDONLY)), "", "bash"}
+			},
+			errContains: "destination path is empty",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := tc.args(t)
+			cfg, err := parseBwrapArgs(args)
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("parseBwrapArgs(%q) = %v, want error containing %q", args, err, tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseBwrapArgs(%q) failed: %v", args, err)
+			}
+			if diff := cmp.Diff(tc.wantMounts, cfg.Mounts); diff != "" {
+				t.Errorf("mounts mismatch (-want +got):\n%s", diff)
+			}
+			for fd := range cfg.bindFDs {
+				flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+				if err != nil {
+					t.Fatalf("fcntl(%d, F_GETFD): %v", fd, err)
+				}
+				if flags&unix.FD_CLOEXEC == 0 {
+					t.Errorf("fd %d is not close-on-exec after parsing", fd)
+				}
+			}
+		})
+	}
+}
+
+// TestRunscFDFlag checks that the descriptors of the runsc global fd flags
+// are found.
+func TestRunscFDFlag(t *testing.T) {
+	fs := flag.NewFlagSet("runsc", flag.ContinueOnError)
+	fs.Int("log-fd", 7, "")
+	fs.Int("debug-log-fd", -1, "")
+	fs.Int("coverage-fd", 9, "")
+	for _, tc := range []struct {
+		fd   int
+		want string
+	}{
+		{fd: 7, want: "log-fd"},
+		{fd: 9, want: "coverage-fd"},
+		{fd: 8, want: ""},
+	} {
+		if got := runscFDFlag(tc.fd, fs.Lookup); got != tc.want {
+			t.Errorf("runscFDFlag(%d) = %q, want %q", tc.fd, got, tc.want)
+		}
 	}
 }

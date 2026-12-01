@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -34,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
@@ -94,6 +96,8 @@ type bwrapConfig struct {
 	AsPID1      bool
 	hasArgv0    bool
 	nextPerms   *uint32
+	// bindFDs holds the descriptors that --bind-fd and --ro-bind-fd took.
+	bindFDs map[int]bool
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -143,6 +147,79 @@ func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, rea
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// runscFDFlags are the runsc global flags that give runsc a file descriptor.
+// runsc uses these descriptors itself.
+var runscFDFlags = []string{"log-fd", "debug-log-fd", "panic-log-fd", "coverage-fd"}
+
+// runscFDFlag returns the name of the flag in runscFDFlags that gives runsc
+// fd, or "" if no flag gives it. lookup finds a flag by name.
+func runscFDFlag(fd int, lookup func(name string) *flag.Flag) string {
+	for _, name := range runscFDFlags {
+		if f := lookup(name); f != nil && f.Value.String() == strconv.Itoa(fd) {
+			return name
+		}
+	}
+	return ""
+}
+
+// takeBindFD returns the host path of the file that fd refers to, for use as
+// the source of a bind mount. The sandbox mounts the path, not fd, so the path
+// must name the same file on the same mount as fd. takeBindFD refuses a file
+// that is deleted, a file that has no path in the mount namespace of runsc, a
+// symbolic link, and a path that is not valid UTF-8, which the OCI
+// specification cannot hold.
+//
+// takeBindFD refuses a close-on-exec fd that no earlier call took. execve(2)
+// closes such an fd, so it did not come from the caller of runsc. runsc does
+// not need fd after this call, so takeBindFD makes fd close-on-exec. Thus the
+// runsc processes that run the sandbox do not get it.
+func (c *bwrapConfig) takeBindFD(fd int) (string, error) {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		return "", err
+	}
+	if flags&unix.FD_CLOEXEC != 0 && !c.bindFDs[fd] {
+		return "", fmt.Errorf("runsc did not get it from its caller")
+	}
+	const mask = unix.STATX_TYPE | unix.STATX_INO | unix.STATX_MNT_ID
+	var fdStat unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, mask, &fdStat); err != nil {
+		return "", err
+	}
+	if fdStat.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return "", fmt.Errorf("it refers to a symbolic link")
+	}
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(path) || !utf8.ValidString(path) {
+		return "", fmt.Errorf("no usable host path names the file it refers to (%q)", path)
+	}
+	var pathStat unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, mask, &pathStat); err != nil || !sameFile(&fdStat, &pathStat) {
+		return "", fmt.Errorf("no usable host path names the file it refers to (%q)", path)
+	}
+	unix.CloseOnExec(fd)
+	if c.bindFDs == nil {
+		c.bindFDs = make(map[int]bool)
+	}
+	c.bindFDs[fd] = true
+	return path, nil
+}
+
+// sameFile reports whether a and b describe the same file on the same mount.
+// The mount is compared only if the kernel reports it for both.
+func sameFile(a, b *unix.Statx_t) bool {
+	if a.Dev_major != b.Dev_major || a.Dev_minor != b.Dev_minor || a.Ino != b.Ino {
+		return false
+	}
+	if a.Mask&b.Mask&unix.STATX_MNT_ID != 0 && a.Mnt_id != b.Mnt_id {
+		return false
+	}
+	return true
 }
 
 // getRootMount returns the root mount if it exists.

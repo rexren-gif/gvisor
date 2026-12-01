@@ -492,6 +492,73 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "UnshareUserTry",
+			args: []string{"--unshare-user-try", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:         os.Environ(),
+				UID:         -1,
+				GID:         -1,
+				UnshareUser: true,
+				Args:        []string{"bash"},
+			},
+		},
+		{
+			name: "UnshareUserTryWithUIDAndGID",
+			args: []string{"--unshare-user-try", "--uid", "1234", "--gid", "5678", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:         os.Environ(),
+				UID:         1234,
+				GID:         5678,
+				UnshareUser: true,
+				Args:        []string{"bash"},
+			},
+		},
+		{
+			name: "UnshareUserAndUnshareUserTry",
+			args: []string{"--unshare-user", "--unshare-user-try", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:         os.Environ(),
+				UID:         -1,
+				GID:         -1,
+				UnshareUser: true,
+				Args:        []string{"bash"},
+			},
+		},
+		{
+			name: "UnshareAllAndUnshareUserTry",
+			args: []string{"--unshare-all", "--unshare-user-try", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:         os.Environ(),
+				UID:         -1,
+				GID:         -1,
+				UnshareUser: true,
+				UnshareNet:  true,
+				Args:        []string{"bash"},
+			},
+		},
+		{
+			name: "UnshareCgroupTry",
+			args: []string{"--unshare-cgroup-try", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// A flag that takes no argument does not consume the next word.
+			name: "UnshareUserTryTakesNoArgument",
+			args: []string{"--unshare-user-try", "--unshare-cgroup-try", "--", "id", "-u"},
+			wantCfg: &bwrapConfig{
+				Env:         os.Environ(),
+				UID:         -1,
+				GID:         -1,
+				UnshareUser: true,
+				Args:        []string{"id", "-u"},
+			},
+		},
+		{
 			name:        "Userns",
 			args:        []string{"--userns", "3", "bash"},
 			errContains: "--userns is currently not supported by runsc",

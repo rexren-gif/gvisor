@@ -92,14 +92,25 @@ application itself sits in a host namespace.
 | Flag | Arguments | Behavior in gVisor | Difference from `bwrap` |
 | :--- | :--- | :--- | :--- |
 | `--unshare-user` | None | Host-side only. Runs the sandbox processes (Sentry and Gofer) in a new Linux user namespace (`specs.UserNamespace`) with UID/GID mappings back to the invoking user, which is what allows rootless execution. | Nothing implies this flag. Omit it and the specification carries no namespaces at all, and the command runs as UID/GID 0 in gVisor's own user namespace. |
+| `--unshare-user-try` | None | Same as `--unshare-user`. | Never runs the command without the user namespace; see the note below. |
 | `--unshare-net` | None | Disables networking entirely (`--network=none`). The sandbox gets a loopback interface and no host connectivity. | — |
 | `--unshare-all` | None | Implies `--unshare-user` and `--unshare-net`. | Only those two parts do anything. Every other namespace it would unshare under native `bwrap` is already isolated. |
 | `--unshare-ipc` | None | The Sentry always implements its own System V IPC and POSIX message queues. | No-op. The isolation is already there, so the flag has nothing left to do. |
 | `--unshare-pid` | None | The Sentry always runs the command in its own process tree; host PIDs are never visible. | No-op, as above. |
 | `--unshare-uts` | None | The Sentry always owns the sandbox hostname; use `--hostname` to set it. | No-op, as above. |
 | `--unshare-cgroup` | None | The Sentry always presents its own `cgroupfs` at `/sys/fs/cgroup`. | No-op, as above. |
+| `--unshare-cgroup-try` | None | Same as `--unshare-cgroup`. | No-op, as above. |
 
 <!-- mdformat on -->
+
+> **NOTE:** `--unshare-user-try` asks for the user namespace only if the host
+> can create one, and `runsc` never falls back to a sandbox without it. A caller
+> that is not root cannot start the sandbox without the user namespace. For
+> root, `runsc` does not start when `user.max_user_namespaces` is less than 2,
+> so this limit never removes the namespace from a sandbox that starts. If a
+> seccomp or LSM policy blocks new user namespaces (for example systemd's
+> `RestrictNamespaces=`), the command fails with `--unshare-user-try`, also as
+> root where the same command without the flag runs.
 
 > **NOTE:** Without `--unshare-net` the sandbox runs with `runsc
 > --network=host`, which forwards the application's socket calls to host
@@ -117,8 +128,8 @@ application itself sits in a host namespace.
 | :--- | :--- | :--- | :--- |
 | `--chdir` | `<DIR>` | Sets the initial working directory (`spec.Process.Cwd`). | `DIR` is a host path, translated to the sandbox path through the bind mounts, so `--bind /home/me/work /work --chdir /home/me/work` starts in `/work`. A path under no bind mount source leaves the working directory at `/`. |
 | `--hostname` | `<NAME>` | Sets the hostname the Sentry reports inside the sandbox (`spec.Hostname`). | — |
-| `--uid` | `<UID>` | Custom UID in the sandbox (`spec.Process.User.UID`). Requires `--unshare-user`. | — |
-| `--gid` | `<GID>` | Custom GID in the sandbox (`spec.Process.User.GID`). Requires `--unshare-user`. | — |
+| `--uid` | `<UID>` | Custom UID in the sandbox (`spec.Process.User.UID`). Requires `--unshare-user` or `--unshare-user-try`. | — |
+| `--gid` | `<GID>` | Custom GID in the sandbox (`spec.Process.User.GID`). Requires `--unshare-user` or `--unshare-user-try`. | — |
 | `--argv0` | `<VALUE>` | Runs the program named by the command but passes `VALUE` as its `argv[0]`. May appear at most once, and rejects an empty value. | — |
 
 <!-- mdformat on -->

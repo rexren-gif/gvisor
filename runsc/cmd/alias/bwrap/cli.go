@@ -34,6 +34,8 @@ import (
 const (
 	flagBind          = "bind"
 	flagRoBind        = "ro-bind"
+	flagBindFD        = "bind-fd"
+	flagRoBindFD      = "ro-bind-fd"
 	flagTmpfs         = "tmpfs"
 	flagUnshareNet    = "unshare-net"
 	flagChdir         = "chdir"
@@ -69,6 +71,8 @@ type Cli struct {
 	// Placeholders for bwrap flags.
 	bind          string
 	roBind        string
+	bindFD        string
+	roBindFD      string
 	tmpfs         string
 	unshareNet    bool
 	chdir         string
@@ -115,6 +119,8 @@ func (*Cli) Usage() string {
 func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.bind, flagBind, "", "Bind mount SRC to DEST.")
 	f.StringVar(&c.roBind, flagRoBind, "", "Read-only bind mount SRC to DEST.")
+	f.StringVar(&c.bindFD, flagBindFD, "", "Bind mount the file that open descriptor FD refers to at DEST.")
+	f.StringVar(&c.roBindFD, flagRoBindFD, "", "Read-only bind mount the file that open descriptor FD refers to at DEST.")
 	f.StringVar(&c.tmpfs, flagTmpfs, "", "Mount tmpfs at DEST.")
 	f.BoolVar(&c.unshareNet, flagUnshareNet, false, "Unshare network namespace.")
 	f.StringVar(&c.chdir, flagChdir, "", "Change directory to DIR.")
@@ -193,6 +199,10 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseBind(bwrapArgs, i)
 		case flagRoBind:
 			i, err = cfg.parseRoBind(bwrapArgs, i)
+		case flagBindFD:
+			i, err = cfg.parseBindFD(bwrapArgs, i, flagBindFD, false /* readOnly */)
+		case flagRoBindFD:
+			i, err = cfg.parseBindFD(bwrapArgs, i, flagRoBindFD, true /* readOnly */)
 		case flagTmpfs:
 			i, err = cfg.parseTmpfs(bwrapArgs, i)
 		case flagUnshareNet:
@@ -301,6 +311,37 @@ func (c *bwrapConfig) parseRoBind(args []string, i int) (int, error) {
 		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagRoBind)
 	}
 	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, true /* readOnly */)
+	if err != nil {
+		return i, err
+	}
+	c.Mounts = append(c.Mounts, mnt)
+	return i + 3, nil
+}
+
+// parseBindFD handles --bind-fd FD DEST and --ro-bind-fd FD DEST. name is the
+// flag name for error messages. The mount source is the host path of the file
+// that FD refers to, as takeBindFD finds it. FD cannot be 0, 1 or 2, because
+// runsc gives its standard streams to the command.
+func (c *bwrapConfig) parseBindFD(args []string, i int, name string, readOnly bool) (int, error) {
+	if i+2 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", name)
+	}
+	n, err := strconv.ParseInt(strings.TrimLeft(args[i+1], " \t\n\v\f\r"), 10, 32)
+	if err != nil || n < 0 {
+		return i, fmt.Errorf("bwrap: --%s: %q is not a valid file descriptor", name, args[i+1])
+	}
+	fd := int(n)
+	if fd <= 2 {
+		return i, fmt.Errorf("bwrap: --%s: fd %d is a standard stream of the command, use a different file descriptor", name, fd)
+	}
+	if runscName := runscFDFlag(fd, flag.Lookup); runscName != "" {
+		return i, fmt.Errorf("bwrap: --%s: fd %d is used by runsc --%s", name, fd, runscName)
+	}
+	src, err := c.takeBindFD(fd)
+	if err != nil {
+		return i, fmt.Errorf("bwrap: --%s: Can't use fd %d: %v", name, fd, err)
+	}
+	mnt, err := c.newMount(src, args[i+2], sandbox.MountTypeBind, readOnly)
 	if err != nil {
 		return i, err
 	}

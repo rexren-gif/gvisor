@@ -43,6 +43,8 @@ line unchanged.
 | :--- | :--- | :--- | :--- |
 | `--bind` | `<SRC> <DEST>` | Bind mounts `SRC` to `DEST`. When `SRC` is the host root (`/`) and `DEST` is not, the mount also gets `rbind, rprivate, nosuid, nodev`. | — |
 | `--ro-bind` | `<SRC> <DEST>` | Read-only bind mounts `SRC` to `DEST`. Sets `spec.Root.Readonly = true` if `DEST` is `/`. | — |
+| `--bind-fd` | `<FD> <DEST>` | Bind mounts the directory or file that the open descriptor `FD` refers to at `DEST`. `FD` may be an `O_PATH` descriptor. | `runsc` mounts the host path of `FD`, not the descriptor itself. `FD` cannot be 0, 1 or 2, and the same `FD` may appear more than once. See notes. |
+| `--ro-bind-fd` | `<FD> <DEST>` | Read-only variant of `--bind-fd`. | Same as `--bind-fd`. |
 | `--tmpfs` | `<DEST>` | Mounts a fresh `tmpfs` filesystem at `DEST`. | — |
 | `--dir` | `<DEST>` | Creates a directory at `DEST`, like `bwrap`: an existing `DEST` is left as it is, and a missing one is created with its parents. Under a `--bind` the directory is created on the host and outlives the sandbox; under a `--ro-bind` a missing `DEST` fails with `Can't mkdir`. | Where no bind mount backs `DEST` (for example under a `--tmpfs`), the directory is a fresh `tmpfs` mount rather than a plain directory. |
 | `--perms` | `<OCTAL>` | Sets the mode of the mount created by the next `--tmpfs` or `--dir`. Must come right before that flag, takes an octal value up to `07777`, and may appear once per action. | Without it, the mount keeps the `tmpfs` default of `01777`, where `bwrap` uses `0755`. `--file`, `--bind-data`, and `--ro-bind-data` are not supported yet. |
@@ -57,6 +59,24 @@ line unchanged.
 
 > **NOTE:** `SRC` must exist on the host. A missing source aborts the run with
 > `Can't find source path` before the sandbox starts.
+
+> **NOTE:** `--bind-fd` and `--ro-bind-fd` mount a path. When `runsc` parses
+> the command line, it reads the path of `FD` from `/proc/self/fd/FD` and
+> refuses `FD` if that path does not name the same file on the same mount. This
+> is the case for a deleted file, a symbolic link, a pipe or socket, and a file
+> that has no path in the mount namespace of `runsc`. The sandbox opens the path
+> later, when it starts. If a process renames the path or any directory in it,
+> or replaces one of them with a symbolic link, between these two steps, the
+> sandbox mounts what the path names at that time. Under `sudo`, the sandbox
+> opens the path as root. Thus these flags do not protect against a process
+> that can change a directory on the path.
+
+> **NOTE:** `FD` must be open when `runsc` starts. `sudo` closes descriptors
+> above 2 unless its policy lets you keep them (`sudo -C`). `FD` cannot be 0, 1
+> or 2, because the command gets the standard streams of `runsc`. `FD` also
+> cannot be a descriptor that `runsc` uses itself, for example for `--log-fd` or
+> `--coverage-fd`. The same `FD` may appear in more than one flag. The command
+> in the sandbox does not get `FD`.
 
 > **NOTE:** Every sandbox gets `/proc`, `/sys`, `/dev`, `/dev/pts`,
 > `/sys/fs/cgroup`, and `/tmp`, all backed by gVisor's own implementations of

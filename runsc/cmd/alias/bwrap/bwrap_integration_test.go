@@ -1196,3 +1196,150 @@ func TestDev(t *testing.T) {
 		})
 	}
 }
+
+// TestBindFD checks that --bind-fd and --ro-bind-fd mount the file that the
+// descriptor refers to.
+func TestBindFD(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat("/mnt"); err != nil || !info.IsDir() {
+		t.Fatalf("bind destination /mnt is not a directory: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	const contents = "bind fd contents\n"
+	// script prints the contents of /mnt/input, then "writable" or
+	// "read-only" for /mnt.
+	const script = "cat /mnt/input; if echo x > /mnt/output 2>/dev/null; then echo writable; else echo read-only; fi"
+
+	// newDir returns a new host directory that holds the file input.
+	newDir := func(t *testing.T) string {
+		t.Helper()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "input"), []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	// openFD opens path with flags as a file for exec.Cmd.ExtraFiles.
+	openFD := func(t *testing.T, path string, flags int) *os.File {
+		t.Helper()
+		fd, err := unix.Open(path, flags|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("open %q: %v", path, err)
+		}
+		f := os.NewFile(uintptr(fd), path)
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+
+	tests := []struct {
+		name string
+		// setup returns the descriptor that the command line names as fd 3,
+		// and the bwrap arguments that follow "--ro-bind / /".
+		setup       func(t *testing.T) (*os.File, []string)
+		wantOutput  string
+		errContains string
+	}{
+		{
+			name: "BindFD",
+			setup: func(t *testing.T) (*os.File, []string) {
+				dir := newDir(t)
+				t.Cleanup(func() {
+					if got, err := os.ReadFile(filepath.Join(dir, "output")); err != nil || string(got) != "x\n" {
+						t.Errorf("host file output = %q, %v, want %q", got, err, "x\n")
+					}
+				})
+				return openFD(t, dir, unix.O_RDONLY), []string{"--bind-fd", "3", "/mnt", "--", "/bin/sh", "-c", script}
+			},
+			wantOutput: contents + "writable\n",
+		},
+		{
+			name: "RoBindFD",
+			setup: func(t *testing.T) (*os.File, []string) {
+				return openFD(t, newDir(t), unix.O_RDONLY), []string{"--ro-bind-fd", "3", "/mnt", "--", "/bin/sh", "-c", script}
+			},
+			wantOutput: contents + "read-only\n",
+		},
+		{
+			name: "RoBindFDUnshareUser",
+			setup: func(t *testing.T) (*os.File, []string) {
+				return openFD(t, newDir(t), unix.O_RDONLY), []string{"--unshare-user", "--ro-bind-fd", "3", "/mnt", "--", "/bin/sh", "-c", script}
+			},
+			wantOutput: contents + "read-only\n",
+		},
+		{
+			name: "OPathFD",
+			setup: func(t *testing.T) (*os.File, []string) {
+				return openFD(t, newDir(t), unix.O_PATH), []string{"--bind-fd", "3", "/mnt", "--", "/bin/sh", "-c", script}
+			},
+			wantOutput: contents + "writable\n",
+		},
+		{
+			name: "RegularFileFD",
+			setup: func(t *testing.T) (*os.File, []string) {
+				dir := newDir(t)
+				target := filepath.Join(dir, "target")
+				if err := os.WriteFile(target, []byte("target\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				return openFD(t, filepath.Join(dir, "input"), unix.O_RDONLY), []string{"--ro-bind-fd", "3", target, "--", "/bin/cat", target}
+			},
+			wantOutput: contents,
+		},
+		{
+			name: "RenamedDir",
+			setup: func(t *testing.T) (*os.File, []string) {
+				dir := newDir(t)
+				f := openFD(t, dir, unix.O_RDONLY)
+				if err := os.Rename(dir, dir+".renamed"); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.RemoveAll(dir + ".renamed") })
+				return f, []string{"--ro-bind-fd", "3", "/mnt", "--", "/bin/sh", "-c", script}
+			},
+			wantOutput: contents + "read-only\n",
+		},
+		{
+			name: "DeletedDir",
+			setup: func(t *testing.T) (*os.File, []string) {
+				dir := newDir(t)
+				f := openFD(t, dir, unix.O_RDONLY)
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+				return f, []string{"--bind-fd", "3", "/mnt", "--", "/bin/true"}
+			},
+			errContains: "--bind-fd: Can't use fd 3: no usable host path names the file",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, bwrapArgs := tc.setup(t)
+			args := append([]string{"--root", newRunRootDir(t), "bwrap", "--ro-bind", "/", "/"}, bwrapArgs...)
+			cmd := exec.Command(specutils.ExePath, args...)
+			cmd.ExtraFiles = []*os.File{f}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := testutil.RunCmd(cmd)
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(stderr.String(), tc.errContains) {
+					t.Fatalf("runsc bwrap = %v, stderr %q, want failure with %q", err, stderr.String(), tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != tc.wantOutput {
+				t.Errorf("output = %q, want %q", got, tc.wantOutput)
+			}
+		})
+	}
+}

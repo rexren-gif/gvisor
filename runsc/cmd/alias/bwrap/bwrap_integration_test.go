@@ -235,6 +235,42 @@ func TestUserAndGroup(t *testing.T) {
 			wantUID: "uid=12345",
 			wantGID: "gid=54321",
 		},
+		{
+			name: "UnshareUserTryDefaultUser",
+			bwrapArgs: []string{
+				"--unshare-user-try",
+				"--ro-bind", "/", "/",
+				"--",
+				"/usr/bin/id",
+			},
+			wantUID: fmt.Sprintf("uid=%d", os.Getuid()),
+			wantGID: fmt.Sprintf("gid=%d", os.Getgid()),
+		},
+		{
+			name: "UnshareUserTryCustomUIDAndGID",
+			bwrapArgs: []string{
+				"--unshare-user-try",
+				"--uid", "12345",
+				"--gid", "54321",
+				"--ro-bind", "/", "/",
+				"--",
+				"/usr/bin/id",
+			},
+			wantUID: "uid=12345",
+			wantGID: "gid=54321",
+		},
+		{
+			name: "UnshareAllAndUnshareUserTry",
+			bwrapArgs: []string{
+				"--unshare-all",
+				"--unshare-user-try",
+				"--uid", "12345",
+				"--ro-bind", "/", "/",
+				"--",
+				"/usr/bin/id", "-u",
+			},
+			wantUID: "12345",
+		},
 	}
 
 	for _, tc := range tests {
@@ -264,6 +300,30 @@ func TestUserAndGroup(t *testing.T) {
 				t.Errorf("output = %q, want GID %q", output, tc.wantGID)
 			}
 		})
+	}
+}
+
+// TestUnshareCgroupTry checks that --unshare-cgroup-try takes no argument and
+// that the command runs.
+func TestUnshareCgroupTry(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	cmd := exec.Command(specutils.ExePath,
+		"--root", newRunRootDir(t), "bwrap",
+		"--unshare-cgroup-try",
+		"--ro-bind", "/", "/",
+		"--", "/bin/sh", "-c", "echo ok")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := testutil.RunCmd(cmd); err != nil {
+		t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "ok" {
+		t.Errorf("output = %q, want %q", got, "ok")
 	}
 }
 

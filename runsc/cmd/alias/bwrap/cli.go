@@ -32,68 +32,72 @@ import (
 )
 
 const (
-	flagBind          = "bind"
-	flagRoBind        = "ro-bind"
-	flagTmpfs         = "tmpfs"
-	flagUnshareNet    = "unshare-net"
-	flagChdir         = "chdir"
-	flagHelp          = "help"
-	flagSetEnv        = "setenv"
-	flagClearEnv      = "clearenv"
-	flagUnsetEnv      = "unsetenv"
-	flagUID           = "uid"
-	flagGID           = "gid"
-	flagUnshareUser   = "unshare-user"
-	flagUserns        = "userns"
-	flagUnshareIPC    = "unshare-ipc"
-	flagUnsharePID    = "unshare-pid"
-	flagUnshareUTS    = "unshare-uts"
-	flagHostname      = "hostname"
-	flagProc          = "proc"
-	flagUnshareCgroup = "unshare-cgroup"
-	flagUnshareAll    = "unshare-all"
-	flagShareNet      = "share-net"
-	flagCapDrop       = "cap-drop"
-	flagCapAdd        = "cap-add"
-	flagNewSession    = "new-session"
-	flagDieWithParent = "die-with-parent"
-	flagArgv0         = "argv0"
-	flagPerms         = "perms"
-	flagDir           = "dir"
-	flagAsPID1        = "as-pid-1"
-	flagDev           = "dev"
+	flagBind             = "bind"
+	flagRoBind           = "ro-bind"
+	flagTmpfs            = "tmpfs"
+	flagUnshareNet       = "unshare-net"
+	flagChdir            = "chdir"
+	flagHelp             = "help"
+	flagSetEnv           = "setenv"
+	flagClearEnv         = "clearenv"
+	flagUnsetEnv         = "unsetenv"
+	flagUID              = "uid"
+	flagGID              = "gid"
+	flagUnshareUser      = "unshare-user"
+	flagUnshareUserTry   = "unshare-user-try"
+	flagUserns           = "userns"
+	flagUnshareIPC       = "unshare-ipc"
+	flagUnsharePID       = "unshare-pid"
+	flagUnshareUTS       = "unshare-uts"
+	flagHostname         = "hostname"
+	flagProc             = "proc"
+	flagUnshareCgroup    = "unshare-cgroup"
+	flagUnshareCgroupTry = "unshare-cgroup-try"
+	flagUnshareAll       = "unshare-all"
+	flagShareNet         = "share-net"
+	flagCapDrop          = "cap-drop"
+	flagCapAdd           = "cap-add"
+	flagNewSession       = "new-session"
+	flagDieWithParent    = "die-with-parent"
+	flagArgv0            = "argv0"
+	flagPerms            = "perms"
+	flagDir              = "dir"
+	flagAsPID1           = "as-pid-1"
+	flagDev              = "dev"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
 type Cli struct {
 	// Placeholders for bwrap flags.
-	bind          string
-	roBind        string
-	tmpfs         string
-	unshareNet    bool
-	chdir         string
-	setEnv        string
-	clearEnv      bool
-	unsetEnv      string
-	uid           int
-	gid           int
-	unshareUser   bool
-	unshareIPC    bool
-	unsharePID    bool
-	unshareUTS    bool
-	unshareCgroup bool
-	unshareAll    bool
-	hostname      string
-	proc          string
-	capDrop       string
-	capAdd        string
-	newSession    bool
-	dieWithParent bool
-	argv0         string
-	perms         string
-	dir           string
-	asPID1        bool
-	dev           string
+	bind             string
+	roBind           string
+	tmpfs            string
+	unshareNet       bool
+	chdir            string
+	setEnv           string
+	clearEnv         bool
+	unsetEnv         string
+	uid              int
+	gid              int
+	unshareUser      bool
+	unshareUserTry   bool
+	unshareIPC       bool
+	unsharePID       bool
+	unshareUTS       bool
+	unshareCgroup    bool
+	unshareCgroupTry bool
+	unshareAll       bool
+	hostname         string
+	proc             string
+	capDrop          string
+	capAdd           string
+	newSession       bool
+	dieWithParent    bool
+	argv0            string
+	perms            string
+	dir              string
+	asPID1           bool
+	dev              string
 }
 
 // Name implements subcommands.Command.Name.
@@ -124,12 +128,14 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&c.uid, flagUID, -1, "Custom uid in the sandbox (requires --unshare-user or --userns)")
 	f.IntVar(&c.gid, flagGID, -1, "Custom gid in the sandbox (requires --unshare-user or --userns)")
 	f.BoolVar(&c.unshareUser, flagUnshareUser, false, "Create new user namespace (may be automatically implied if not root)")
+	f.BoolVar(&c.unshareUserTry, flagUnshareUserTry, false, "Same as --unshare-user (runsc does not fall back to no user namespace)")
 	f.BoolVar(&c.unshareIPC, flagUnshareIPC, false, "Create new ipc namespace")
 	f.BoolVar(&c.unsharePID, flagUnsharePID, false, "Create new pid namespace")
 	f.BoolVar(&c.unshareUTS, flagUnshareUTS, false, "Create new uts namespace")
 	f.StringVar(&c.hostname, flagHostname, "", "Custom hostname in the sandbox")
 	f.StringVar(&c.proc, flagProc, "", "Mount new procfs on DEST")
 	f.BoolVar(&c.unshareCgroup, flagUnshareCgroup, false, "Create new cgroup namespace")
+	f.BoolVar(&c.unshareCgroupTry, flagUnshareCgroupTry, false, "No-op: the sandbox always has its own cgroup hierarchy")
 	f.BoolVar(&c.unshareAll, flagUnshareAll, false, "Unshare every namespace we support by default")
 	f.StringVar(&c.capDrop, flagCapDrop, "", "Drop capabilities when running as privileged user")
 	f.StringVar(&c.capAdd, flagCapAdd, "", "Add capabilities when running as privileged user")
@@ -211,13 +217,13 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseUID(bwrapArgs, i)
 		case flagGID:
 			i, err = cfg.parseGID(bwrapArgs, i)
-		case flagUnshareUser:
+		case flagUnshareUser, flagUnshareUserTry:
 			i, err = cfg.parseUnshareUser(bwrapArgs, i)
 		case flagUserns:
 			i, err = cfg.parseUserns(bwrapArgs, i)
 		case flagHostname:
 			i, err = cfg.parseHostname(bwrapArgs, i)
-		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup, flagNewSession, flagDieWithParent:
+		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup, flagUnshareCgroupTry, flagNewSession, flagDieWithParent:
 			i, err = cfg.parseNoopZeroArg(bwrapArgs, i)
 		case flagProc:
 			i, err = cfg.parseProc(bwrapArgs, i)
@@ -423,6 +429,20 @@ func (c *bwrapConfig) parseGID(args []string, i int) (int, error) {
 	return i + 2, nil
 }
 
+// parseUnshareUser handles --unshare-user and --unshare-user-try.
+//
+// --unshare-user-try asks for the user namespace only if the host can create
+// it. runsc does not fall back to a sandbox without the user namespace, so
+// --unshare-user-try is the same as --unshare-user:
+//   - A caller that is not root cannot start the sandbox without the user
+//     namespace.
+//   - For root, runsc does not start when user.max_user_namespaces is less
+//     than 2 (see runsc/hostsettings). Thus this limit does not remove the
+//     namespace from a sandbox that starts.
+//   - If a seccomp or LSM policy blocks new user namespaces, the sandbox does
+//     not start.
+//
+// --uid and --gid apply to both flags.
 func (c *bwrapConfig) parseUnshareUser(args []string, i int) (int, error) {
 	c.UnshareUser = true
 	return i + 1, nil
@@ -491,8 +511,9 @@ func (c *bwrapConfig) parseUserns(args []string, i int) (int, error) {
 
 // parseNoopZeroArg parses flags that are treated as no-ops.
 //
-// --unshare-ipc, --unshare-pid, --unshare-uts and --unshare-cgroup are no-ops
-// because the Sentry already virtualizes those namespaces in every sandbox.
+// --unshare-ipc, --unshare-pid, --unshare-uts, --unshare-cgroup and
+// --unshare-cgroup-try are no-ops because the Sentry already virtualizes those
+// namespaces in every sandbox.
 //
 // --new-session is a no-op because its purpose is to block TIOCSTI input
 // injection into the host terminal, and the Sentry leaves TIOCSTI
@@ -523,7 +544,9 @@ func (c *bwrapConfig) parseShareNet(args []string, i int) (int, error) {
 	return i + 1, fmt.Errorf("bwrap: --%s is currently not supported by runsc", flagShareNet)
 }
 
-// Todo: - set unshare-user-try to true also after implementing it.
+// parseUnshareAll handles --unshare-all. It sets the user namespace (see
+// parseUnshareUser) and the network namespace. The other namespaces are
+// always private to the sandbox.
 func (c *bwrapConfig) parseUnshareAll(args []string, i int) (int, error) {
 	c.UnshareUser = true
 	c.UnshareNet = true

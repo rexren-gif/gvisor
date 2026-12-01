@@ -102,8 +102,10 @@ type bwrapConfig struct {
 	InfoFD *int
 	// BlockFD is the --block-fd file descriptor, or nil.
 	BlockFD *int
-	// unusedFDs holds the descriptors of --info-fd and --block-fd flags that
-	// a later one of the same flag replaces.
+	// JSONStatusFD is the --json-status-fd file descriptor, or nil.
+	JSONStatusFD *int
+	// unusedFDs holds the descriptors of --info-fd, --block-fd and
+	// --json-status-fd flags that a later one of the same flag replaces.
 	unusedFDs []int
 }
 
@@ -497,8 +499,8 @@ func runscFD(fd int) string {
 	return ""
 }
 
-// takeFD takes over the --info-fd or --block-fd descriptor fd, named after the
-// flag, and returns a close-on-exec duplicate. It closes fd, so that the runsc
+// takeFD takes over the descriptor fd of the flag name, such as --info-fd,
+// and returns a close-on-exec duplicate. It closes fd, so that the runsc
 // processes that run the sandbox do not keep it open. A stdio descriptor stays
 // open, so that runsc can still report errors; nullStdio replaces it later.
 func takeFD(fd int, name string) (int, error) {
@@ -538,48 +540,68 @@ func nullStdio(fd int) error {
 	return nil
 }
 
-// infoPollInterval is how often writeInfo checks for a signal while it waits
-// for --info-fd to take data.
-const infoPollInterval = 100 * time.Millisecond
+// pollInterval is how often writeJSON checks for a signal while it waits for
+// its descriptor to take data.
+const pollInterval = 100 * time.Millisecond
 
-// writeInfo writes the --info-fd JSON object, with the host PID of the
-// sandbox process as "child-pid", to fd, and closes fd. It waits until fd can
-// take the object, which is smaller than PIPE_BUF, so the write does not
-// block. If a signal comes in sigCh before the write, writeInfo writes
-// nothing and returns that signal.
-func writeInfo(ctx context.Context, sb *sandbox.Sandbox, fd int, sigCh <-chan os.Signal) (os.Signal, error) {
+// writeInfo writes the --info-fd JSON object, with pid, the host PID of the
+// sandbox process, as "child-pid", to fd, and closes fd. If a signal comes in
+// sigCh before the write, writeInfo writes nothing and returns that signal.
+func writeInfo(fd, pid int, sigCh <-chan os.Signal) (os.Signal, error) {
 	defer unix.Close(fd)
-	// poll never reports a read-only pipe as ready to write.
-	if mode, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err == nil && mode&unix.O_ACCMODE == unix.O_RDONLY {
-		return nil, fmt.Errorf("failed to write to --%s: %v", flagInfoFD, unix.EBADF)
-	}
-	pid, err := sb.PID(ctx)
-	if err != nil {
-		return nil, err
-	}
 	data, err := json.MarshalIndent(map[string]int{"child-pid": pid}, "", "    ")
 	if err != nil {
 		return nil, err
 	}
-	data = append(data, '\n')
-	for {
-		if sig := pendingSignal(sigCh); sig != nil {
-			return sig, nil
-		}
-		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, int(infoPollInterval.Milliseconds()))
-		if err == unix.EINTR || (err == nil && n == 0) {
-			continue
-		}
-		// fd is ready, or the write reports the error.
-		break
+	return writeJSON(fd, flagInfoFD, append(data, '\n'), sigCh, true)
+}
+
+// writeStatus writes v as one line of JSON to fd, the --json-status-fd
+// descriptor. It does not close fd. signalFirst is as for writeJSON.
+func writeStatus(fd int, v map[string]int, sigCh <-chan os.Signal, signalFirst bool) (os.Signal, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return writeJSON(fd, flagJSONStatusFD, append(data, '\n'), sigCh, signalFirst)
+}
+
+// writeJSON writes data to fd, the descriptor that --name gives. data is
+// smaller than PIPE_BUF, so once poll reports a pipe as ready, one write
+// stores all of data and does not block. If a signal comes in sigCh while
+// writeJSON waits for fd to be ready, writeJSON writes nothing and returns
+// that signal. If signalFirst is true, a signal that is in sigCh before the
+// write also stops it, even if fd is ready. A write that
+// fails with EAGAIN waits again. The Go runtime ends the process on SIGPIPE
+// only for os.File writes to fds 1 and 2, so a pipe without a reader makes
+// unix.Write return EPIPE.
+func writeJSON(fd int, name string, data []byte, sigCh <-chan os.Signal, signalFirst bool) (os.Signal, error) {
+	// poll never reports a read-only pipe as ready to write.
+	if mode, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err == nil && mode&unix.O_ACCMODE == unix.O_RDONLY {
+		return nil, fmt.Errorf("failed to write to --%s: %v", name, unix.EBADF)
 	}
 	for len(data) > 0 {
+		for first := true; ; first = false {
+			timeout := int(pollInterval.Milliseconds())
+			if first && !signalFirst {
+				// Write at once if fd is ready.
+				timeout = 0
+			} else if sig := pendingSignal(sigCh); sig != nil {
+				return sig, nil
+			}
+			n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, timeout)
+			if err == unix.EINTR || (err == nil && n == 0) {
+				continue
+			}
+			// fd is ready, or the write reports the error.
+			break
+		}
 		n, err := unix.Write(fd, data)
-		if err == unix.EINTR {
+		if err == unix.EINTR || err == unix.EAGAIN {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to write to --%s: %v", flagInfoFD, err)
+			return nil, fmt.Errorf("failed to write to --%s: %v", name, err)
 		}
 		data = data[n:]
 	}
@@ -631,10 +653,11 @@ func pendingSignal(sigCh <-chan os.Signal) os.Signal {
 
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
-	infoFD, blockFD := -1, -1
-	// infoStdio and blockStdio are the descriptors of --info-fd and
-	// --block-fd if they are stdio descriptors that runsc uses, or -1.
-	infoStdio, blockStdio := -1, -1
+	infoFD, blockFD, statusFD := -1, -1, -1
+	// infoStdio, blockStdio and statusStdio are the descriptors of
+	// --info-fd, --block-fd and --json-status-fd if they are stdio
+	// descriptors that runsc uses, or -1.
+	infoStdio, blockStdio, statusStdio := -1, -1, -1
 	if c.InfoFD != nil {
 		fd, err := takeFD(*c.InfoFD, flagInfoFD)
 		if err != nil {
@@ -650,9 +673,24 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 			}
 		}()
 	}
+	// runsc keeps the --json-status-fd descriptor until it exits. This defer
+	// runs after the one that closes the sandbox, so the reader gets end of
+	// file only after the sandbox is gone.
+	if c.JSONStatusFD != nil {
+		fd, err := takeFD(*c.JSONStatusFD, flagJSONStatusFD)
+		if err != nil {
+			return util.Errorf("%v", err)
+		}
+		statusFD = fd
+		if *c.JSONStatusFD <= 2 {
+			statusStdio = *c.JSONStatusFD
+		}
+		defer unix.Close(statusFD)
+	}
 	// A --block-fd that cannot be read releases the command at once. So
-	// does one that --info-fd already used, as writing the info closes it.
-	if c.BlockFD != nil && (c.InfoFD == nil || *c.BlockFD != *c.InfoFD) {
+	// does one that --info-fd already used, as writing the info closes it,
+	// and one that --json-status-fd uses.
+	if c.BlockFD != nil && (c.InfoFD == nil || *c.BlockFD != *c.InfoFD) && (c.JSONStatusFD == nil || *c.BlockFD != *c.JSONStatusFD) {
 		if fd, err := takeFD(*c.BlockFD, flagBlockFD); err != nil {
 			log.Warningf("%v; not waiting for it", err)
 		} else {
@@ -662,22 +700,22 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 			}
 		}
 	}
-	// A replaced --info-fd or --block-fd descriptor must not stay open in the
-	// runsc processes that run the sandbox. takeFD has already closed the
-	// descriptors in use.
+	// A replaced --info-fd, --block-fd or --json-status-fd descriptor must not
+	// stay open in the runsc processes that run the sandbox. takeFD has
+	// already closed the descriptors in use.
 	for _, fd := range c.unusedFDs {
 		if fd > 2 && inherited(fd) == nil {
 			unix.CloseOnExec(fd)
 		}
 	}
 
-	// While the sandbox waits for --info-fd and --block-fd, a signal that
-	// would otherwise end runsc stops the sandbox instead of leaving it
-	// behind. A SIGINT or SIGHUP that runsc started with ignored stays
-	// ignored. The Go runtime does not keep SIGTERM and SIGQUIT ignored, so
-	// signal.Ignored cannot report them.
+	// While the sandbox waits for --info-fd, --block-fd and
+	// --json-status-fd, a signal that would otherwise end runsc stops the
+	// sandbox instead of leaving it behind. A SIGINT or SIGHUP that runsc
+	// started with ignored stays ignored. The Go runtime does not keep
+	// SIGTERM and SIGQUIT ignored, so signal.Ignored cannot report them.
 	var sigCh chan os.Signal
-	if infoFD >= 0 || blockFD >= 0 {
+	if infoFD >= 0 || blockFD >= 0 || statusFD >= 0 {
 		sigCh = make(chan os.Signal, 1)
 		for _, sig := range []os.Signal{unix.SIGINT, unix.SIGTERM, unix.SIGHUP, unix.SIGQUIT} {
 			if !signal.Ignored(sig) {
@@ -685,6 +723,14 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 			}
 		}
 		defer signal.Stop(sigCh)
+		// If the reader of a stdio descriptor that runsc uses is gone, an
+		// os.File write to it, such as an error message to os.Stderr, must
+		// not end runsc and leave the sandbox behind. While a channel gets
+		// SIGPIPE, the Go runtime does not end runsc on it, and the write
+		// returns EPIPE. Processes that runsc starts get the default action.
+		pipeCh := make(chan os.Signal, 1)
+		signal.Notify(pipeCh, unix.SIGPIPE)
+		defer signal.Stop(pipeCh)
 	}
 	// stoppedBy records that sig stopped the sandbox before the command ran.
 	stoppedBy := func(sig os.Signal) subcommands.ExitStatus {
@@ -727,22 +773,38 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 		argv = append([]string{c.Argv0}, argv[1:]...)
 	}
 
-	// The sandbox runs before --info-fd reports its PID, and the command
-	// waits for --block-fd. A signal stops either wait, which lasts as long
-	// as the process at the other end of the descriptor wants. Once a signal
-	// stops the sandbox, nothing is written to --info-fd.
-	if infoFD >= 0 {
-		fd := infoFD
-		infoFD = -1
-		sig, err := writeInfo(ctx, sb, fd, sigCh)
-		if sig != nil {
-			return stoppedBy(sig)
-		}
+	// The sandbox runs before --info-fd and --json-status-fd report its PID,
+	// and the command waits for --block-fd. A signal stops each wait, which
+	// lasts as long as the process at the other end of the descriptor wants.
+	// Once a signal stops the sandbox, nothing more is written to --info-fd
+	// or --json-status-fd.
+	if infoFD >= 0 || statusFD >= 0 {
+		pid, err := sb.PID(ctx)
 		if err != nil {
 			return util.Errorf("bwrap: %v", err)
 		}
-		if err := nullStdio(infoStdio); err != nil {
-			return util.Errorf("bwrap: %v", err)
+		if infoFD >= 0 {
+			fd := infoFD
+			infoFD = -1
+			sig, err := writeInfo(fd, pid, sigCh)
+			if sig != nil {
+				return stoppedBy(sig)
+			}
+			if err != nil {
+				return util.Errorf("bwrap: %v", err)
+			}
+			if err := nullStdio(infoStdio); err != nil {
+				return util.Errorf("bwrap: %v", err)
+			}
+		}
+		if statusFD >= 0 {
+			sig, err := writeStatus(statusFD, map[string]int{"child-pid": pid}, sigCh, true)
+			if sig != nil {
+				return stoppedBy(sig)
+			}
+			if err != nil {
+				return util.Errorf("bwrap: %v", err)
+			}
 		}
 	}
 	if blockFD >= 0 {
@@ -759,12 +821,32 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 	if err := nullStdio(blockStdio); err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
+	if err := nullStdio(statusStdio); err != nil {
+		return util.Errorf("bwrap: %v", err)
+	}
 
 	res, err := sb.Exec(ctx, argv, execOpts...)
 	if err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
 	*waitStatus = unix.WaitStatus(res.ExitCode << 8)
+	if statusFD >= 0 {
+		// sb.Exec relayed or dropped the signals that came while it ran, so
+		// they do not stop the write.
+		for pendingSignal(sigCh) != nil {
+			// Discard the signal.
+		}
+		// The command has exited, so runsc exits with its status even if
+		// the exit code cannot be written. A signal stops only a wait for
+		// room in statusFD.
+		sig, err := writeStatus(statusFD, map[string]int{"exit-code": res.ExitCode}, sigCh, false)
+		if sig != nil {
+			log.Warningf("bwrap: not writing the exit code to --%s on %v", flagJSONStatusFD, sig)
+		}
+		if err != nil {
+			log.Warningf("bwrap: %v", err)
+		}
+	}
 	return subcommands.ExitSuccess
 }
 

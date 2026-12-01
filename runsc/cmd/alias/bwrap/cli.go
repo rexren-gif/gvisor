@@ -64,6 +64,7 @@ const (
 	flagDev           = "dev"
 	flagInfoFD        = "info-fd"
 	flagBlockFD       = "block-fd"
+	flagJSONStatusFD  = "json-status-fd"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
@@ -98,6 +99,7 @@ type Cli struct {
 	dev           string
 	infoFD        string
 	blockFD       string
+	jsonStatusFD  string
 }
 
 // Name implements subcommands.Command.Name.
@@ -146,6 +148,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
 	f.StringVar(&c.infoFD, flagInfoFD, "", "Write the host PID of the sandbox process as JSON to FD, then close FD")
 	f.StringVar(&c.blockFD, flagBlockFD, "", "Wait for data or end of file on FD before running COMMAND")
+	f.StringVar(&c.jsonStatusFD, flagJSONStatusFD, "", "Write the host PID of the sandbox process, then the exit code of COMMAND, as JSON lines to FD")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -247,12 +250,20 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseFD(bwrapArgs, i, flagInfoFD, &cfg.InfoFD)
 		case flagBlockFD:
 			i, err = cfg.parseFD(bwrapArgs, i, flagBlockFD, &cfg.BlockFD)
+		case flagJSONStatusFD:
+			i, err = cfg.parseFD(bwrapArgs, i, flagJSONStatusFD, &cfg.JSONStatusFD)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// --info-fd closes its descriptor once it writes, and --json-status-fd
+	// writes to its descriptor until runsc exits.
+	if cfg.InfoFD != nil && cfg.JSONStatusFD != nil && *cfg.InfoFD == *cfg.JSONStatusFD {
+		return nil, fmt.Errorf("bwrap: --%s and --%s can't share fd %d", flagInfoFD, flagJSONStatusFD, *cfg.InfoFD)
 	}
 
 	cfg.resolveEnv()
@@ -493,8 +504,8 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 	return i + 2, nil
 }
 
-// parseFD handles --info-fd FD and --block-fd FD, and stores FD in fd. Only
-// the last FD of a repeated flag is used.
+// parseFD handles --info-fd FD, --block-fd FD and --json-status-fd FD, and
+// stores FD in fd. Only the last FD of a repeated flag is used.
 func (c *bwrapConfig) parseFD(args []string, i int, name string, fd **int) (int, error) {
 	if i+1 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", name)

@@ -17,6 +17,7 @@ package bwrap
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +63,7 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagArgs          = "args"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
@@ -94,6 +96,7 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	args          string
 }
 
 // Name implements subcommands.Command.Name.
@@ -140,6 +143,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.args, flagArgs, "", "Read more options from FD, as NUL-separated strings")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -163,86 +167,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 		UID: -1,
 		GID: -1,
 	}
-	var err error
-	for i := 0; i < len(bwrapArgs); {
-		arg := bwrapArgs[i]
-
-		// --perms only modifies the operation that immediately follows it.
-		if cfg.nextPerms != nil && (!strings.HasPrefix(arg, "--") || !acceptsPerms(strings.TrimPrefix(arg, "--"))) {
-			return nil, fmt.Errorf("bwrap: --%s must be followed by an option that creates a file", flagPerms)
-		}
-
-		// Bwrap passes the rest of the arguments to the command.
-		if arg == "--" {
-			cfg.Args = bwrapArgs[i+1:]
-			break
-		}
-		if !strings.HasPrefix(arg, "--") {
-			// Bwrap does not allow flags with `-` prefix.
-			if strings.HasPrefix(arg, "-") {
-				return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
-			}
-			// If the argument is not a flag, pass the rest of the args as application arguments.
-			cfg.Args = bwrapArgs[i:]
-			break
-		}
-		// Parse the flags.
-		strippedArg := strings.TrimPrefix(arg, "--")
-		switch strippedArg {
-		case flagBind:
-			i, err = cfg.parseBind(bwrapArgs, i)
-		case flagRoBind:
-			i, err = cfg.parseRoBind(bwrapArgs, i)
-		case flagTmpfs:
-			i, err = cfg.parseTmpfs(bwrapArgs, i)
-		case flagUnshareNet:
-			i, err = cfg.parseUnshareNet(bwrapArgs, i)
-		case flagShareNet:
-			i, err = cfg.parseShareNet(bwrapArgs, i)
-		case flagChdir:
-			i, err = cfg.parseChdir(bwrapArgs, i)
-		case flagSetEnv:
-			i, err = cfg.parseSetEnv(bwrapArgs, i)
-		case flagClearEnv:
-			i, err = cfg.parseClearEnv(bwrapArgs, i)
-		case flagUnsetEnv:
-			i, err = cfg.parseUnsetEnv(bwrapArgs, i)
-		case flagUID:
-			i, err = cfg.parseUID(bwrapArgs, i)
-		case flagGID:
-			i, err = cfg.parseGID(bwrapArgs, i)
-		case flagUnshareUser:
-			i, err = cfg.parseUnshareUser(bwrapArgs, i)
-		case flagUserns:
-			i, err = cfg.parseUserns(bwrapArgs, i)
-		case flagHostname:
-			i, err = cfg.parseHostname(bwrapArgs, i)
-		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup, flagNewSession, flagDieWithParent:
-			i, err = cfg.parseNoopZeroArg(bwrapArgs, i)
-		case flagProc:
-			i, err = cfg.parseProc(bwrapArgs, i)
-		case flagUnshareAll:
-			i, err = cfg.parseUnshareAll(bwrapArgs, i)
-		case flagCapDrop:
-			i, err = cfg.parseCapDrop(bwrapArgs, i)
-		case flagCapAdd:
-			i, err = cfg.parseCapAdd(bwrapArgs, i)
-		case flagArgv0:
-			i, err = cfg.parseArgv0(bwrapArgs, i)
-		case flagPerms:
-			i, err = cfg.parsePerms(bwrapArgs, i)
-		case flagDir:
-			i, err = cfg.parseDir(bwrapArgs, i)
-		case flagAsPID1:
-			i, err = cfg.parseAsPID1(bwrapArgs, i)
-		case flagDev:
-			i, err = cfg.parseDev(bwrapArgs, i)
-		default:
-			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
-		}
-		if err != nil {
-			return nil, err
-		}
+	if err := cfg.parseOptions(bwrapArgs, false /* fromFD */); err != nil {
+		return nil, err
 	}
 
 	cfg.resolveEnv()
@@ -251,6 +177,109 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 		return nil, fmt.Errorf("bwrap: no command specified")
 	}
 	return cfg, nil
+}
+
+// parseOptions parses the options in args. When fromFD is false, args is the
+// command line, and parseOptions sets c.Args to the command that follows the
+// options. When fromFD is true, args is the data of an --args flag. Then "--"
+// or the first argument that is not an option ends the options, and
+// parseOptions ignores the remaining arguments.
+func (c *bwrapConfig) parseOptions(args []string, fromFD bool) error {
+	var err error
+	for i := 0; i < len(args); {
+		arg := args[i]
+
+		// --perms only modifies the operation that immediately follows it.
+		// --args gives the pending --perms to the first option in its data.
+		if c.nextPerms != nil && arg != "--"+flagArgs && (!strings.HasPrefix(arg, "--") || !acceptsPerms(strings.TrimPrefix(arg, "--"))) {
+			return fmt.Errorf("bwrap: --%s must be followed by an option that creates a file", flagPerms)
+		}
+
+		// "--" ends the options. On the command line, the arguments that
+		// follow it are the command.
+		if arg == "--" {
+			if !fromFD {
+				c.Args = args[i+1:]
+			}
+			return nil
+		}
+		if !strings.HasPrefix(arg, "--") {
+			// Bwrap does not allow flags with `-` prefix.
+			if strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("bwrap: Unknown option: %s", arg)
+			}
+			// An argument that is not an option ends the options. On the
+			// command line, it and the arguments that follow it are the
+			// command.
+			if !fromFD {
+				c.Args = args[i:]
+			}
+			return nil
+		}
+		// Parse the flags.
+		strippedArg := strings.TrimPrefix(arg, "--")
+		switch strippedArg {
+		case flagBind:
+			i, err = c.parseBind(args, i)
+		case flagRoBind:
+			i, err = c.parseRoBind(args, i)
+		case flagTmpfs:
+			i, err = c.parseTmpfs(args, i)
+		case flagUnshareNet:
+			i, err = c.parseUnshareNet(args, i)
+		case flagShareNet:
+			i, err = c.parseShareNet(args, i)
+		case flagChdir:
+			i, err = c.parseChdir(args, i)
+		case flagSetEnv:
+			i, err = c.parseSetEnv(args, i)
+		case flagClearEnv:
+			i, err = c.parseClearEnv(args, i)
+		case flagUnsetEnv:
+			i, err = c.parseUnsetEnv(args, i)
+		case flagUID:
+			i, err = c.parseUID(args, i)
+		case flagGID:
+			i, err = c.parseGID(args, i)
+		case flagUnshareUser:
+			i, err = c.parseUnshareUser(args, i)
+		case flagUserns:
+			i, err = c.parseUserns(args, i)
+		case flagHostname:
+			i, err = c.parseHostname(args, i)
+		case flagUnshareIPC, flagUnsharePID, flagUnshareUTS, flagUnshareCgroup, flagNewSession, flagDieWithParent:
+			i, err = c.parseNoopZeroArg(args, i)
+		case flagProc:
+			i, err = c.parseProc(args, i)
+		case flagUnshareAll:
+			i, err = c.parseUnshareAll(args, i)
+		case flagCapDrop:
+			i, err = c.parseCapDrop(args, i)
+		case flagCapAdd:
+			i, err = c.parseCapAdd(args, i)
+		case flagArgv0:
+			i, err = c.parseArgv0(args, i)
+		case flagPerms:
+			i, err = c.parsePerms(args, i)
+		case flagDir:
+			i, err = c.parseDir(args, i)
+		case flagAsPID1:
+			i, err = c.parseAsPID1(args, i)
+		case flagDev:
+			i, err = c.parseDev(args, i)
+		case flagArgs:
+			if fromFD {
+				return fmt.Errorf("bwrap: --%s is not allowed in --%s data", flagArgs, flagArgs)
+			}
+			i, err = c.parseArgs(args, i)
+		default:
+			return fmt.Errorf("bwrap: Unknown option: %s", arg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Cli) getBwrapArgs(args []string) []string {
@@ -588,4 +617,73 @@ func (c *bwrapConfig) parsePerms(args []string, i int) (int, error) {
 // and --ro-bind-data. Add them here as they are implemented.
 func acceptsPerms(flagName string) bool {
 	return flagName == flagTmpfs || flagName == flagDir || flagName == flagPerms
+}
+
+// parseArgs handles --args FD. It reads FD to the end and parses the
+// NUL-separated strings in the data as options at the position of --args. A
+// NUL after the last string is optional. The options in the data must be
+// complete: a value of an option cannot come from the command line, and a
+// --perms in the data must be followed by its operation in the data.
+func (c *bwrapConfig) parseArgs(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagArgs)
+	}
+	// The kernel takes a descriptor as a 32-bit value, so a larger number
+	// refers to a different descriptor.
+	fd, err := strconv.ParseInt(args[i+1], 10, 32)
+	if err != nil || fd < 0 {
+		return i, fmt.Errorf("bwrap: Invalid --%s fd %q", flagArgs, args[i+1])
+	}
+	data, err := readArgsFD(int(fd))
+	if err != nil {
+		return i, fmt.Errorf("bwrap: Can't read --%s fd %d: %v", flagArgs, fd, err)
+	}
+	var fdArgs []string
+	if len(data) > 0 {
+		fdArgs = strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	}
+	if err := c.parseOptions(fdArgs, true /* fromFD */); err != nil {
+		return i, err
+	}
+	if c.nextPerms != nil {
+		return i, fmt.Errorf("bwrap: --%s must be followed by an option that creates a file", flagPerms)
+	}
+	return i + 2, nil
+}
+
+// runscFDFlags are the global runsc flags that give runsc a descriptor of its
+// own. Keep them in sync with the descriptor flags in runsc/cli/cli.go.
+var runscFDFlags = []string{"log-fd", "debug-log-fd", "panic-log-fd", "coverage-fd"}
+
+// readArgsFD reads fd to the end. fd must be a descriptor that runsc inherited
+// and that no global runsc flag uses. runsc opens its own descriptors
+// close-on-exec, and a descriptor that survived execve is not close-on-exec.
+// When a stdio descriptor is closed at startup, the Go runtime opens /dev/null
+// on it, so it reads as empty data. readArgsFD reads from a
+// close-on-exec duplicate and closes fd, so that the runsc processes that run
+// the sandbox do not keep it open. It does not close a stdio descriptor,
+// because a file that runsc opens later can then get that number.
+func readArgsFD(fd int) ([]byte, error) {
+	for _, name := range runscFDFlags {
+		if f := flag.Lookup(name); f != nil && f.Value.String() == strconv.Itoa(fd) {
+			return nil, fmt.Errorf("runsc uses it for --%s", name)
+		}
+	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		return nil, err
+	}
+	if flags&unix.FD_CLOEXEC != 0 {
+		return nil, fmt.Errorf("runsc did not inherit it")
+	}
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	if fd > 2 {
+		unix.Close(fd)
+	}
+	f := os.NewFile(uintptr(dup), "")
+	defer f.Close()
+	return io.ReadAll(f)
 }

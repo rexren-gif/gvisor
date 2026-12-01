@@ -16,6 +16,7 @@ package bwrap
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -943,6 +945,424 @@ func TestParseFlags(t *testing.T) {
 				t.Errorf("bwrapConfig mismatch (-got +want):\n%s", diff)
 			}
 		})
+	}
+}
+
+// argsFD returns a descriptor open for reading on a file that holds data. The
+// descriptor is not close-on-exec, as a descriptor that runsc inherits.
+func argsFD(t *testing.T, data string) testFD {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "args")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatalf("Failed to write %s: %v", path, err)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("Failed to open %s: %v", path, err)
+	}
+	return closeAtCleanup(t, fd)
+}
+
+// testFD is a descriptor and the identity of its file. A descriptor number
+// that a test closes can get a different file later, for example the epoll
+// descriptor of the Go runtime.
+type testFD struct {
+	fd       int
+	dev, ino uint64
+}
+
+// newTestFD returns fd and the identity of its file.
+func newTestFD(t *testing.T, fd int) testFD {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatalf("Failed to stat fd %d: %v", fd, err)
+	}
+	return testFD{fd: fd, dev: uint64(st.Dev), ino: uint64(st.Ino)}
+}
+
+// closeAtCleanup returns fd as a testFD, and closes it at test cleanup if it
+// is still open on the same file.
+func closeAtCleanup(t *testing.T, fd int) testFD {
+	t.Helper()
+	tfd := newTestFD(t, fd)
+	t.Cleanup(func() {
+		if tfd.isOpen() {
+			unix.Close(tfd.fd)
+		}
+	})
+	return tfd
+}
+
+// isOpen reports whether the descriptor is still open on the same file.
+func (tfd testFD) isOpen() bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(tfd.fd, &st); err != nil {
+		return false
+	}
+	return uint64(st.Dev) == tfd.dev && uint64(st.Ino) == tfd.ino
+}
+
+// TestParseArgsFD checks --args. Each string in fdData is the data of one
+// descriptor, and an "FD<n>" argument stands for the number of descriptor n.
+func TestParseArgsFD(t *testing.T) {
+	tests := []struct {
+		name        string
+		fdData      []string
+		args        []string
+		wantCfg     *bwrapConfig
+		errContains string
+	}{
+		{
+			name:   "SetEnv",
+			fdData: []string{"--setenv\x00FOO\x00bar\x00"},
+			args:   []string{"--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "FOO=bar"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "OptionsAtPositionOfArgs",
+			fdData: []string{"--setenv\x00A\x002\x00"},
+			args:   []string{"--setenv", "A", "1", "--args", "FD0", "--setenv", "B", "x", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "A=1", "A=2", "B=x"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "SeveralArgs",
+			fdData: []string{"--setenv\x00A\x001\x00", "--setenv\x00B\x002\x00"},
+			args:   []string{"--args", "FD1", "--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "B=2", "A=1"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "NoTrailingNUL",
+			fdData: []string{"--setenv\x00FOO\x00bar"},
+			args:   []string{"--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "FOO=bar"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "EmptyValue",
+			fdData: []string{"--setenv\x00E\x00\x00"},
+			args:   []string{"--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "E="),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "EmptyData",
+			fdData: []string{""},
+			args:   []string{"--args", "FD0", "--", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "DashDashEndsData",
+			fdData: []string{"--setenv\x00A\x001\x00--\x00--setenv\x00B\x002\x00"},
+			args:   []string{"--args", "FD0", "--setenv", "C", "3", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "A=1", "C=3"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "NonOptionEndsData",
+			fdData: []string{"--setenv\x00A\x001\x00echo\x00--setenv\x00B\x002\x00"},
+			args:   []string{"--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  append(os.Environ(), "A=1"),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "EmptyStringEndsData",
+			fdData: []string{"\x00--setenv\x00B\x002\x00"},
+			args:   []string{"--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:   "PermsBeforeArgs",
+			fdData: []string{"--tmpfs\x00/foo\x00"},
+			args:   []string{"--perms", "0700", "--args", "FD0", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Mode: permsPtr(0700)}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name:   "PermsInData",
+			fdData: []string{"--perms\x000700\x00--tmpfs\x00/foo\x00"},
+			args:   []string{"--args", "FD0", "--tmpfs", "/bar", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeTmpfs, Destination: "/foo", Mode: permsPtr(0700)},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/bar"},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:        "CommandInDataOnly",
+			fdData:      []string{"echo\x00hi\x00"},
+			args:        []string{"--args", "FD0"},
+			errContains: "no command specified",
+		},
+		{
+			name:        "ValueFromCommandLine",
+			fdData:      []string{"--setenv\x00K\x00"},
+			args:        []string{"--args", "FD0", "vv", "bash"},
+			errContains: "--setenv takes 2 arguments",
+		},
+		{
+			name:        "ArgsInData",
+			fdData:      []string{"--args\x000\x00"},
+			args:        []string{"--args", "FD0", "bash"},
+			errContains: "--args is not allowed in --args data",
+		},
+		{
+			name:        "UnknownOptionInData",
+			fdData:      []string{"-x\x00"},
+			args:        []string{"--args", "FD0", "bash"},
+			errContains: "Unknown option: -x",
+		},
+		{
+			name:        "PermsBeforeEmptyData",
+			fdData:      []string{""},
+			args:        []string{"--perms", "0700", "--args", "FD0", "--tmpfs", "/foo", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			name:        "PermsBeforeDataWithoutOperation",
+			fdData:      []string{"--setenv\x00A\x001\x00"},
+			args:        []string{"--perms", "0700", "--args", "FD0", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			name:        "PermsAtEndOfData",
+			fdData:      []string{"--perms\x000700\x00"},
+			args:        []string{"--args", "FD0", "--tmpfs", "/foo", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			name:        "SameFDTwice",
+			fdData:      []string{"--setenv\x00A\x001\x00"},
+			args:        []string{"--args", "FD0", "--args", "FD0", "bash"},
+			errContains: "Can't read --args fd",
+		},
+		{
+			name:        "MissingFD",
+			args:        []string{"--args"},
+			errContains: "--args takes 1 argument",
+		},
+		{
+			name:        "NonNumericFD",
+			args:        []string{"--args", "abc", "bash"},
+			errContains: `Invalid --args fd "abc"`,
+		},
+		{
+			name:        "NegativeFD",
+			args:        []string{"--args", "-1", "bash"},
+			errContains: `Invalid --args fd "-1"`,
+		},
+		{
+			// 2^32 + 3 refers to descriptor 3 in the kernel.
+			name:        "FDAbove32Bits",
+			args:        []string{"--args", "4294967299", "bash"},
+			errContains: `Invalid --args fd "4294967299"`,
+		},
+		{
+			name:        "FDAboveMaxInt32",
+			args:        []string{"--args", "2147483648", "bash"},
+			errContains: `Invalid --args fd "2147483648"`,
+		},
+		{
+			name:        "ClosedFD",
+			args:        []string{"--args", "1000000", "bash"},
+			errContains: "Can't read --args fd 1000000",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fds := make([]testFD, len(tc.fdData))
+			for n, data := range tc.fdData {
+				fds[n] = argsFD(t, data)
+			}
+			args := make([]string, len(tc.args))
+			for k, arg := range tc.args {
+				args[k] = arg
+				if n, err := strconv.Atoi(strings.TrimPrefix(arg, "FD")); err == nil && strings.HasPrefix(arg, "FD") {
+					args[k] = strconv.Itoa(fds[n].fd)
+				}
+			}
+
+			cfg, err := parseBwrapArgs(args)
+			var open []int
+			for _, fd := range fds {
+				if fd.isOpen() {
+					open = append(open, fd.fd)
+				}
+			}
+			if tc.errContains != "" {
+				if err == nil {
+					t.Fatalf("got nil, want error containing %v", tc.errContains)
+				}
+				if !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("got error %v, want error containing %v", err, tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if len(open) != 0 {
+				t.Errorf("descriptors %v are open after --args read them", open)
+			}
+			if diff := cmp.Diff(cfg, tc.wantCfg, cmpopts.IgnoreUnexported(bwrapConfig{})); diff != "" {
+				t.Errorf("bwrapConfig mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestParseArgsFDCloseOnExec checks that --args rejects a close-on-exec
+// descriptor, which runsc did not inherit, and leaves it open.
+func TestParseArgsFDCloseOnExec(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("Failed to open %s: %v", os.DevNull, err)
+	}
+	defer f.Close()
+	tfd := newTestFD(t, int(f.Fd()))
+	fd := strconv.Itoa(tfd.fd)
+	want := "Can't read --args fd " + fd + ": runsc did not inherit it"
+	if _, err := parseBwrapArgs([]string{"--args", fd, "bash"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("parseBwrapArgs(--args %s) = %v, want error containing %q", fd, err, want)
+	}
+	if !tfd.isOpen() {
+		t.Errorf("descriptor %s is closed after --args rejected it", fd)
+	}
+}
+
+// TestParseArgsFDRunscFD checks that --args rejects a descriptor that a global
+// runsc flag uses, and leaves it open.
+func TestParseArgsFDRunscFD(t *testing.T) {
+	fd := argsFD(t, "--setenv\x00A\x001\x00")
+	if flag.Lookup("log-fd") == nil {
+		flag.Int("log-fd", -1, "")
+	}
+	if err := flag.CommandLine.Set("log-fd", strconv.Itoa(fd.fd)); err != nil {
+		t.Fatalf("Failed to set --log-fd: %v", err)
+	}
+	defer flag.CommandLine.Set("log-fd", "-1")
+
+	want := "runsc uses it for --log-fd"
+	if _, err := parseBwrapArgs([]string{"--args", strconv.Itoa(fd.fd), "bash"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("parseBwrapArgs(--args %d) = %v, want error containing %q", fd.fd, err, want)
+	}
+	if !fd.isOpen() {
+		t.Errorf("descriptor %d is closed after --args rejected it", fd.fd)
+	}
+}
+
+// TestParseArgsFDPipe checks --args with a pipe that gets the data in parts.
+func TestParseArgsFDPipe(t *testing.T) {
+	const count = 20000
+	for _, nonblock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nonblock=%t", nonblock), func(t *testing.T) {
+			var p [2]int
+			flags := 0
+			if nonblock {
+				flags = unix.O_NONBLOCK
+			}
+			if err := unix.Pipe2(p[:], flags); err != nil {
+				t.Fatalf("Failed to create pipe: %v", err)
+			}
+			r := closeAtCleanup(t, p[0])
+			// The write end is blocking, so that the writes wait for the
+			// reader.
+			if err := unix.SetNonblock(p[1], false); err != nil {
+				t.Fatalf("Failed to clear O_NONBLOCK: %v", err)
+			}
+			w := os.NewFile(uintptr(p[1]), "args writer")
+			go func() {
+				defer w.Close()
+				for n := 0; n < count; n++ {
+					if _, err := w.WriteString("--setenv\x00V" + strconv.Itoa(n) + "\x00x\x00"); err != nil {
+						return
+					}
+				}
+			}()
+
+			cfg, err := parseBwrapArgs([]string{"--args", strconv.Itoa(r.fd), "bash"})
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if r.isOpen() {
+				t.Errorf("descriptor %d is open after --args read it", r.fd)
+			}
+			if got, want := len(cfg.Env), len(os.Environ())+count; got != want {
+				t.Errorf("len(Env) = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestParseArgsFDLarge checks --args with many options.
+func TestParseArgsFDLarge(t *testing.T) {
+	const count = 50000
+	var data strings.Builder
+	for n := 0; n < count; n++ {
+		data.WriteString("--setenv\x00V" + strconv.Itoa(n) + "\x00" + strings.Repeat("x", 20) + "\x00")
+	}
+	fd := argsFD(t, data.String())
+	cfg, err := parseBwrapArgs([]string{"--args", strconv.Itoa(fd.fd), "bash"})
+	if fd.isOpen() {
+		t.Errorf("descriptor %d is open after --args read it", fd.fd)
+	}
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if got, want := len(cfg.Env), len(os.Environ())+count; got != want {
+		t.Errorf("len(Env) = %d, want %d", got, want)
 	}
 }
 

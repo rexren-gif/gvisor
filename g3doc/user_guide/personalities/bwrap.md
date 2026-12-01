@@ -194,3 +194,13 @@ its own to it.
 > combination behaves as it does under native `bwrap`, `--clearenv` included: it
 > takes effect where it appears, wiping what comes before it and keeping what
 > comes after.
+
+### Options From a File Descriptor
+
+<!-- mdformat off(no multiline table support in Kramdown) -->
+
+| Flag | Arguments | Description & OCI Mapping | Difference from `bwrap` |
+| :--- | :--- | :--- | :--- |
+| `--args` | `<FD>` | Reads `FD` to the end and parses the data as options, at the position of `--args`. The data holds NUL-separated strings; a NUL after the last string is optional. The options in the data must be complete: the value of an option cannot come from the command line, and a `--perms` must be followed by its operation in the data. A `--perms` right before `--args` applies to the first option in the data. `--` or the first string that is not an option ends the options in the data, and the rest of the data is ignored, so the command always comes from the command line. The data cannot contain `--args`. `--args` may appear more than once. | `FD` must be a descriptor that `runsc` inherited and does not use for a global flag such as `--log-fd`. An `FD` of `0`, `1`, or `2` stays open after `runsc` reads it. A `0`, `1`, or `2` that is closed when `runsc` starts reads as empty data. The data has no size limit. |
+
+<!-- mdformat on -->

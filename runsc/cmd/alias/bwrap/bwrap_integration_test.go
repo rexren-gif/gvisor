@@ -1196,3 +1196,194 @@ func TestDev(t *testing.T) {
 		})
 	}
 }
+
+// openArgsData returns a file open for reading on a file that holds data. The
+// test cleanup closes it.
+func openArgsData(t *testing.T, data string) *os.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "args")
+	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+		t.Fatalf("failed to write %s: %v", path, err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("failed to open %s: %v", path, err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func TestArgs(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	tests := []struct {
+		name      string
+		runscArgs []string
+		bwrapArgs []string
+		// fdData is the data of descriptors 3, 4, and so on of runsc.
+		fdData []string
+		// stdinData, if not empty, is the data of the stdin of runsc.
+		stdinData string
+		// writeOnlyFD, if set, gives runsc a write-only descriptor 3.
+		writeOnlyFD bool
+		wantOutput  string
+		wantErr     string
+	}{
+		{
+			name: "SetEnv",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "3",
+				"--",
+				"/bin/sh", "-c", "echo $FOO",
+			},
+			fdData:     []string{"--setenv\x00FOO\x00bar\x00"},
+			wantOutput: "bar",
+		},
+		{
+			name: "OptionsAtPositionOfArgs",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--setenv", "A", "1",
+				"--args", "3",
+				"--setenv", "B", "x",
+				"--",
+				"/bin/sh", "-c", "echo $A $B",
+			},
+			fdData:     []string{"--setenv\x00A\x002\x00"},
+			wantOutput: "2 x",
+		},
+		{
+			name: "SeveralArgs",
+			bwrapArgs: []string{
+				"--args", "3",
+				"--args", "4",
+				"--",
+				"/bin/sh", "-c", "echo $A $B",
+			},
+			fdData:     []string{"--ro-bind\x00/\x00/\x00--setenv\x00A\x001", "--setenv\x00B\x002\x00"},
+			wantOutput: "1 2",
+		},
+		{
+			name: "Stdin",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "0",
+				"--",
+				"/bin/sh", "-c", "echo $FOO",
+			},
+			stdinData:  "--setenv\x00FOO\x00bar\x00",
+			wantOutput: "bar",
+		},
+		{
+			name: "PermsBeforeArgs",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--perms", "0700",
+				"--args", "3",
+				"--",
+				"/bin/sh", "-c", "stat -c %a /foo",
+			},
+			fdData:     []string{"--tmpfs\x00/foo\x00"},
+			wantOutput: "700",
+		},
+		{
+			name: "NonOptionEndsData",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "3",
+				"--",
+				"/bin/sh", "-c", "echo A=$A B=$B",
+			},
+			fdData:     []string{"--setenv\x00A\x001\x00/bin/false\x00--setenv\x00B\x002\x00"},
+			wantOutput: "A=1 B=",
+		},
+		{
+			name: "ValueFromCommandLine",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "3",
+				"vv",
+				"--",
+				"/bin/true",
+			},
+			fdData:  []string{"--setenv\x00K\x00"},
+			wantErr: "--setenv takes 2 arguments",
+		},
+		{
+			name: "WriteOnlyDescriptor",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "3",
+				"--",
+				"/bin/true",
+			},
+			writeOnlyFD: true,
+			wantErr:     "Can't read --args fd 3",
+		},
+		{
+			name:      "LogFD",
+			runscArgs: []string{"--log-fd=3"},
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--args", "3",
+				"--",
+				"/bin/true",
+			},
+			fdData:  []string{""},
+			wantErr: "runsc uses it for --log-fd",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{"--root", runRootDir}, tc.runscArgs...)
+			args = append(args, "bwrap")
+			args = append(args, tc.bwrapArgs...)
+			cmd := exec.Command(specutils.ExePath, args...)
+			for _, data := range tc.fdData {
+				cmd.ExtraFiles = append(cmd.ExtraFiles, openArgsData(t, data))
+			}
+			if tc.stdinData != "" {
+				cmd.Stdin = openArgsData(t, tc.stdinData)
+			}
+			if tc.writeOnlyFD {
+				f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatalf("failed to open %s: %v", os.DevNull, err)
+				}
+				defer f.Close()
+				cmd.ExtraFiles = append(cmd.ExtraFiles, f)
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := testutil.RunCmd(cmd)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			if got := strings.TrimSpace(stdout.String()); got != tc.wantOutput {
+				t.Errorf("output = %q, want %q", got, tc.wantOutput)
+			}
+		})
+	}
+}

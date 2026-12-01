@@ -94,6 +94,9 @@ type bwrapConfig struct {
 	AsPID1      bool
 	hasArgv0    bool
 	nextPerms   *uint32
+	// nextSize is the pending --size value in bytes. Zero means that no
+	// --size is pending, because --size rejects zero.
+	nextSize uint64
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -611,4 +614,12 @@ func (c *bwrapConfig) takePerms() *uint32 {
 	perms := c.nextPerms
 	c.nextPerms = nil
 	return perms
+}
+
+// takeSize returns the pending --size value and clears it. Zero means that no
+// --size is pending. The tmpfs then keeps its default size limit.
+func (c *bwrapConfig) takeSize() uint64 {
+	size := c.nextSize
+	c.nextSize = 0
+	return size
 }

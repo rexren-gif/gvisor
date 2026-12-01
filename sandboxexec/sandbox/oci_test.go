@@ -15,6 +15,7 @@
 package sandbox_test
 
 import (
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -207,6 +208,71 @@ func TestSpecMountMode(t *testing.T) {
 			}
 			if !slices.Contains(opts, tc.wantOpt) {
 				t.Errorf("mount options = %v, want it to contain %q", opts, tc.wantOpt)
+			}
+		})
+	}
+}
+
+func TestSpecMountSize(t *testing.T) {
+	const dst = "/mnt/foo"
+
+	tests := []struct {
+		name     string
+		mount    sandbox.Mount
+		wantOpts []string
+	}{
+		{
+			name:     "TmpfsWithSize",
+			mount:    sandbox.Mount{Destination: dst, Type: sandbox.MountTypeTmpfs, Size: 1048576},
+			wantOpts: []string{"size=1048576"},
+		},
+		{
+			name:     "TmpfsWithMaxSize",
+			mount:    sandbox.Mount{Destination: dst, Type: sandbox.MountTypeTmpfs, Size: math.MaxInt64},
+			wantOpts: []string{"size=9223372036854775807"},
+		},
+		{
+			name:     "TmpfsWithSizeAndMode",
+			mount:    sandbox.Mount{Destination: dst, Type: sandbox.MountTypeTmpfs, Size: 4096, Mode: modePtr(0700)},
+			wantOpts: []string{"mode=0700", "size=4096"},
+		},
+		{
+			// A zero Size adds no size= option, so the tmpfs keeps its default
+			// size limit.
+			name:  "TmpfsWithoutSize",
+			mount: sandbox.Mount{Destination: dst, Type: sandbox.MountTypeTmpfs},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := sandbox.DebugSpec(sandbox.WithMount(tc.mount))
+			if err != nil {
+				t.Fatalf("DebugSpec failed: %v", err)
+			}
+
+			var opts []string
+			found := false
+			for _, m := range spec.Mounts {
+				if m.Destination == dst {
+					opts = m.Options
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("no mount with destination %q, got mounts: %+v", dst, spec.Mounts)
+			}
+
+			if len(tc.wantOpts) == 0 {
+				if slices.ContainsFunc(opts, func(o string) bool { return strings.HasPrefix(o, "size=") }) {
+					t.Errorf("mount options = %v, want no size= option", opts)
+				}
+				return
+			}
+			for _, want := range tc.wantOpts {
+				if !slices.Contains(opts, want) {
+					t.Errorf("mount options = %v, want it to contain %q", opts, want)
+				}
 			}
 		})
 	}

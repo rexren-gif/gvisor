@@ -132,6 +132,9 @@ func (m Mount) ociMount() (specs.Mount, error) {
 	if m.Mode != nil {
 		opts = append(opts, fmt.Sprintf("mode=%04o", *m.Mode))
 	}
+	if m.Size != 0 {
+		opts = append(opts, fmt.Sprintf("size=%d", m.Size))
+	}
 
 	return specs.Mount{
 		Destination: filepath.Clean(m.Destination),

@@ -140,6 +140,11 @@ type Mount struct {
 	// Mode is the permission bits of the mount point.
 	// A nil Mode leaves the mount type's own default in place.
 	Mode *uint32
+
+	// Size is the size limit of a tmpfs mount in bytes. It adds "size=".
+	// Zero leaves the default size limit in place. Other mount types
+	// ignore the option.
+	Size uint64
 }
 
 // WithRuntimeDir sets a custom runtime directory where bundle and state files are written.

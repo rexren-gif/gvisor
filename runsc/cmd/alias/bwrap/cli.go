@@ -39,6 +39,8 @@ const (
 	flagRoBind        = "ro-bind"
 	flagBindTry       = "bind-try"
 	flagRoBindTry     = "ro-bind-try"
+	flagDevBind       = "dev-bind"
+	flagDevBindTry    = "dev-bind-try"
 	flagTmpfs         = "tmpfs"
 	flagUnshareNet    = "unshare-net"
 	flagChdir         = "chdir"
@@ -82,6 +84,8 @@ type Cli struct {
 	roBind        string
 	bindTry       string
 	roBindTry     string
+	devBind       string
+	devBindTry    string
 	tmpfs         string
 	unshareNet    bool
 	chdir         string
@@ -131,6 +135,8 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.roBind, flagRoBind, "", "Read-only bind mount SRC to DEST.")
 	f.StringVar(&c.bindTry, flagBindTry, "", "Bind mount SRC to DEST, or skip the mount if SRC does not exist.")
 	f.StringVar(&c.roBindTry, flagRoBindTry, "", "Read-only bind mount SRC to DEST, or skip the mount if SRC does not exist.")
+	f.StringVar(&c.devBind, flagDevBind, "", "Bind mount SRC to DEST, without the nodev option.")
+	f.StringVar(&c.devBindTry, flagDevBindTry, "", "Bind mount SRC to DEST, without the nodev option, or skip the mount if SRC does not exist.")
 	f.StringVar(&c.tmpfs, flagTmpfs, "", "Mount tmpfs at DEST.")
 	f.BoolVar(&c.unshareNet, flagUnshareNet, false, "Unshare network namespace.")
 	f.StringVar(&c.chdir, flagChdir, "", "Change directory to DIR.")
@@ -222,7 +228,7 @@ func parseArgs(bwrapArgs []string, makeDir func(HostDir) error) (*bwrapConfig, e
 		// Parse the flags.
 		strippedArg := strings.TrimPrefix(arg, "--")
 		switch strippedArg {
-		case flagBind, flagRoBind, flagBindTry, flagRoBindTry:
+		case flagBind, flagRoBind, flagBindTry, flagRoBindTry, flagDevBind, flagDevBindTry:
 			i, err = cfg.parseBindMount(bwrapArgs, i)
 		case flagTmpfs:
 			i, err = cfg.parseTmpfs(bwrapArgs, i)
@@ -308,14 +314,20 @@ func (c *Cli) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 Flags parsing functions below.
 */
 
-// parseBindMount handles --bind, --ro-bind, --bind-try and --ro-bind-try.
-// The -try forms skip the mount when SRC does not exist. Other errors with
-// SRC fail. When the parse applies each --dir on the host, a -try flag also
-// mounts a SRC that an earlier --dir creates.
+// parseBindMount handles --bind, --ro-bind, --bind-try, --ro-bind-try,
+// --dev-bind and --dev-bind-try. The -try forms skip the mount when SRC does
+// not exist. Other errors with SRC fail. When the parse applies each --dir on
+// the host, a -try flag also mounts a SRC that an earlier --dir creates.
+//
+// runsc always mounts the Sentry's dev filesystem at /dev and its devpts at
+// /dev/pts, whatever the mount type, and every sandbox has these mounts. Thus
+// --dev-bind and --dev-bind-try add no mount when DEST is one of these paths.
+// SRC is checked first, as for every other DEST.
 func (c *bwrapConfig) parseBindMount(args []string, i int) (int, error) {
 	name := strings.TrimPrefix(args[i], "--")
 	readOnly := name == flagRoBind || name == flagRoBindTry
-	try := name == flagBindTry || name == flagRoBindTry
+	try := name == flagBindTry || name == flagRoBindTry || name == flagDevBindTry
+	dev := name == flagDevBind || name == flagDevBindTry
 	if i+2 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", name)
 	}
@@ -338,6 +350,13 @@ func (c *bwrapConfig) parseBindMount(args []string, i int) (int, error) {
 	mnt, err := c.newBindMount(source, dst, readOnly, absSrc == "/")
 	if err != nil {
 		return i, err
+	}
+	if dev {
+		if mnt.Destination == "/dev" || mnt.Destination == "/dev/pts" {
+			return i + 3, nil
+		}
+		// The --dev-bind flags never add nodev.
+		mnt.NoDev = false
 	}
 	c.Mounts = append(c.Mounts, mnt)
 	return i + 3, nil

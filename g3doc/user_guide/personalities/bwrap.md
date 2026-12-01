@@ -45,6 +45,8 @@ line unchanged.
 | `--ro-bind` | `<SRC> <DEST>` | Read-only bind mounts `SRC` to `DEST`. Sets `spec.Root.Readonly = true` if `DEST` is `/`. | — |
 | `--bind-try` | `<SRC> <DEST>` | Same as `--bind`, but skips the mount when `SRC` does not exist. Other errors with `SRC`, such as a permission error, fail. | `SRC` must exist when `runsc` reads the command line, or come from an earlier `--dir`. A mount point that an earlier mount creates on the host does not count. An empty `SRC` fails. |
 | `--ro-bind-try` | `<SRC> <DEST>` | Same as `--ro-bind`, but skips the mount when `SRC` does not exist. | Same as `--bind-try`. |
+| `--dev-bind` | `<SRC> <DEST>` | Same as `--bind`, but the mount never gets `nodev`, so device files in `SRC` stay usable. | `--bind` does not block device files either. A host root `SRC` differs only with `--character-device-policy=prefer-emulated` or `passthrough`. With `prefer-emulated`, `--bind` blocks the host devices that the Sentry does not implement; with `passthrough`, it blocks every character device; `--dev-bind` blocks none. Under the default `--character-device-policy`, the Sentry serves each open of a character device with its own implementation of that device (for example `null`, `zero`, `urandom`, or `tty`), and a device that the Sentry does not implement (for example `/dev/kvm` or the host `/dev/ptmx`) fails to open with `ENXIO`. Block devices are not accessible. When `DEST` is `/dev` or `/dev/pts`, no mount is added: the sandbox keeps the Sentry's `dev` or `devpts` filesystem there, so the files in `SRC` are not visible, and mounts that earlier flags place below `DEST` stay visible. Unless `SRC` is `/`, mounts below `SRC` on the host, such as `/dev/shm`, are not carried over. |
+| `--dev-bind-try` | `<SRC> <DEST>` | Same as `--dev-bind`, but skips the mount when `SRC` does not exist. | Same as `--dev-bind`, and `SRC` follows the `--bind-try` rules. |
 | `--tmpfs` | `<DEST>` | Mounts a fresh `tmpfs` filesystem at `DEST`. | — |
 | `--dir` | `<DEST>` | Creates a directory at `DEST`, like `bwrap`: an existing `DEST` is left as it is, and a missing one is created with its parents. Under a `--bind` the directory is created on the host and outlives the sandbox; under a `--ro-bind` a missing `DEST` fails with `Can't mkdir`. | Where no bind mount backs `DEST` (for example under a `--tmpfs`), the directory is a fresh `tmpfs` mount rather than a plain directory. |
 | `--perms` | `<OCTAL>` | Sets the mode of the mount created by the next `--tmpfs` or `--dir`. Must come right before that flag, takes an octal value up to `07777`, and may appear once per action. | Without it, the mount keeps the `tmpfs` default of `01777`, where `bwrap` uses `0755`. `--file`, `--bind-data`, and `--ro-bind-data` are not supported yet. |
@@ -58,24 +60,28 @@ line unchanged.
 > nosuid, nodev` options above do not apply to `--bind / /`.
 
 > **NOTE:** `SRC` must exist on the host. A missing source aborts the run with
-> `Can't find source path` before the sandbox starts. `--bind-try` and
-> `--ro-bind-try` skip the mount instead. They look up `SRC` after the earlier
-> `--dir` flags have created their host directories, so an earlier `--dir`
-> under a writable `--bind` can create `SRC`. `--bind` and `--ro-bind` need
-> `SRC` to exist before any `--dir` runs. The kernel looks up `SRC` with the
-> permissions of the user that runs `runsc`, and `runsc` mounts the host path
-> that it finds. The mount looks up that path again when the sandbox starts. A
-> `SRC` that goes through a procfs link to a kernel object, such as
-> `/proc/PID/root` or `/dev/fd/N`, fails. The `rbind, rprivate, nosuid, nodev`
-> options apply only when `SRC`, made absolute and cleaned as text, is `/`. A
-> symlink to `/` does not get them.
+> `Can't find source path` before the sandbox starts. `--bind-try`,
+> `--ro-bind-try`, and `--dev-bind-try` skip the mount instead. They look up
+> `SRC` after the earlier `--dir` flags have created their host directories,
+> so an earlier `--dir` under a writable `--bind` can create `SRC`. `--bind`,
+> `--ro-bind`, and `--dev-bind` need `SRC` to exist before any `--dir` runs.
+> The kernel looks up `SRC` with the permissions of the user that runs
+> `runsc`, and `runsc` mounts the host path that it finds. The mount looks up
+> that path again when the sandbox starts. A `SRC` that goes through a procfs
+> link to a kernel object, such as `/proc/PID/root` or `/dev/fd/N`, fails. The
+> `rbind, rprivate, nosuid, nodev` options apply only when `SRC`, made
+> absolute and cleaned as text, is `/`. A symlink to `/` does not get them.
+> `--dev-bind` and `--dev-bind-try` leave out `nodev`.
 
 > **NOTE:** Every sandbox gets `/proc`, `/sys`, `/dev`, `/dev/pts`,
 > `/sys/fs/cgroup`, and `/tmp`, all backed by gVisor's own implementations of
 > those filesystems. These defaults are applied first and the command line is
-> layered on top of them, so a mount you ask for at one of those paths wins. If
-> no bind mount flag sets the root (`/`), gVisor initializes a fresh `tmpfs`
-> root filesystem at `/`.
+> layered on top of them, so a mount you ask for at one of those paths wins.
+> The exception is `/dev` and `/dev/pts`, where gVisor's own filesystems
+> always stay. `--dev-bind` and `--dev-bind-try` add no mount there; the other
+> bind flags at those paths fail when the sandbox starts. If no bind mount flag
+> sets the root (`/`), gVisor initializes a fresh `tmpfs` root filesystem at
+> `/`.
 
 ### Namespace & Isolation Controls
 

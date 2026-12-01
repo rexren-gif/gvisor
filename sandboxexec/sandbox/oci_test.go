@@ -117,6 +117,26 @@ func TestSpecMountNormalization(t *testing.T) {
 	}
 }
 
+func TestSpecMountMqueue(t *testing.T) {
+	spec, err := sandbox.DebugSpec(sandbox.WithMount(sandbox.Mount{
+		Destination: "/dev/mqueue",
+		Type:        sandbox.MountTypeMqueue,
+	}))
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	want := specs.Mount{Destination: "/dev/mqueue", Type: "mqueue"}
+	for _, m := range spec.Mounts {
+		if m.Destination == want.Destination {
+			if m.Type != want.Type || m.Source != "" || len(m.Options) != 0 {
+				t.Errorf("mount = %+v, want %+v", m, want)
+			}
+			return
+		}
+	}
+	t.Errorf("no mount with destination %q, got mounts: %+v", want.Destination, spec.Mounts)
+}
+
 func TestSpecEnv(t *testing.T) {
 	spec, err := sandbox.DebugSpec(sandbox.WithEnv("TEST_VAR=A", "TEST_VAR=B"))
 	if err != nil {

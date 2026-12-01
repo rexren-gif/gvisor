@@ -48,6 +48,7 @@ line unchanged.
 | `--perms` | `<OCTAL>` | Sets the mode of the mount created by the next `--tmpfs` or `--dir`. Must come right before that flag, takes an octal value up to `07777`, and may appear once per action. | Without it, the mount keeps the `tmpfs` default of `01777`, where `bwrap` uses `0755`. `--file`, `--bind-data`, and `--ro-bind-data` are not supported yet. |
 | `--proc` | `<DEST>` | Mounts a new `procfs` filesystem at `DEST`. Repeating the same `DEST` on one command line is a no-op. | `/proc` is mounted in every sandbox whether or not you pass the flag. |
 | `--dev` | `<DEST>` | Mounts gVisor's `dev` filesystem at `DEST` and a new `devpts` at `DEST/pts`. Repeating the same `DEST` on one command line is a no-op. | The device nodes come from the Sentry, not from host bind mounts. `/dev` is mounted in every sandbox whether or not you pass the flag. |
+| `--mqueue` | `<DEST>` | Mounts the Sentry's POSIX message queue filesystem (`mqueue`) at `DEST`. It shows the queues that `mq_open` creates in the sandbox. A missing `DEST` is created. A second `--mqueue` at the same `DEST` fails with `EBUSY`. | Does not require `--unshare-ipc`, because the sandbox always has its own IPC namespace. A second `--mqueue` at the same `DEST` fails even when another mount at `DEST` comes between the two. A missing `DEST` under a `--ro-bind` does not fail: the mount point exists only in the sandbox. The Sentry does not implement `mq_timedsend`, `mq_timedreceive`, `mq_notify` and `mq_getsetattr` yet, so `mq_send`, `mq_receive`, `mq_notify`, `mq_getattr` and `mq_setattr` fail with `ENOSYS`. |
 
 <!-- mdformat on -->
 
@@ -94,7 +95,7 @@ application itself sits in a host namespace.
 | `--unshare-user` | None | Host-side only. Runs the sandbox processes (Sentry and Gofer) in a new Linux user namespace (`specs.UserNamespace`) with UID/GID mappings back to the invoking user, which is what allows rootless execution. | Nothing implies this flag. Omit it and the specification carries no namespaces at all, and the command runs as UID/GID 0 in gVisor's own user namespace. |
 | `--unshare-net` | None | Disables networking entirely (`--network=none`). The sandbox gets a loopback interface and no host connectivity. | — |
 | `--unshare-all` | None | Implies `--unshare-user` and `--unshare-net`. | Only those two parts do anything. Every other namespace it would unshare under native `bwrap` is already isolated. |
-| `--unshare-ipc` | None | The Sentry always implements its own System V IPC and POSIX message queues. | No-op. The isolation is already there, so the flag has nothing left to do. |
+| `--unshare-ipc` | None | The Sentry always implements its own System V IPC and POSIX message queues. | No-op. The isolation is already there, so the flag has nothing left to do. `--mqueue` works without it. |
 | `--unshare-pid` | None | The Sentry always runs the command in its own process tree; host PIDs are never visible. | No-op, as above. |
 | `--unshare-uts` | None | The Sentry always owns the sandbox hostname; use `--hostname` to set it. | No-op, as above. |
 | `--unshare-cgroup` | None | The Sentry always presents its own `cgroupfs` at `/sys/fs/cgroup`. | No-op, as above. |

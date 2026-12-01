@@ -114,6 +114,9 @@ const (
 	MountTypeDevpts
 	// MountTypeCgroup represents a cgroupfs mount.
 	MountTypeCgroup
+	// MountTypeMqueue represents a POSIX message queue filesystem mount. It
+	// shows the queues of the sandbox's IPC namespace.
+	MountTypeMqueue
 )
 
 // Mount holds settings for a custom host bind directory or in-memory mount.

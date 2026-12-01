@@ -100,6 +100,8 @@ func (t MountType) ociType() (string, error) {
 		return "devpts", nil
 	case MountTypeCgroup:
 		return "cgroupfs", nil
+	case MountTypeMqueue:
+		return "mqueue", nil
 	}
 	return "", fmt.Errorf("unknown mount type %d", t)
 }

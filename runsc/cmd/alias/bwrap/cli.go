@@ -62,6 +62,7 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagMqueue        = "mqueue"
 )
 
 // Cli implements subcommands.Command for the "bwrap" command.
@@ -94,6 +95,7 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	mqueue        string
 }
 
 // Name implements subcommands.Command.Name.
@@ -140,6 +142,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.mqueue, flagMqueue, "", "Mount a POSIX message queue filesystem at DEST")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
@@ -237,6 +240,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagMqueue:
+			i, err = cfg.parseMqueue(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -469,6 +474,32 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 	}
 	c.Mounts = append(c.Mounts, dev, pts)
 
+	return i + 2, nil
+}
+
+// parseMqueue handles --mqueue DEST. The mount shows the POSIX message queues
+// of the sandbox's IPC namespace. The sandbox always has its own IPC namespace,
+// so --mqueue does not require --unshare-ipc.
+//
+// Every mqueue mount in the sandbox has the same root. The Sentry refuses to
+// mount it on top of itself and returns EBUSY, so a second --mqueue at the same
+// DEST fails here, before the sandbox starts. runsc does not keep the
+// command-line order of mounts at one DEST, so any earlier --mqueue at DEST can
+// end up right below this one, even with another mount between the two.
+func (c *bwrapConfig) parseMqueue(args []string, i int) (int, error) {
+	if i+1 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagMqueue)
+	}
+	mnt, err := c.newMount("", args[i+1], sandbox.MountTypeMqueue, false /* readOnly */)
+	if err != nil {
+		return i, err
+	}
+	for _, m := range c.Mounts {
+		if m.Type == sandbox.MountTypeMqueue && m.Destination == mnt.Destination {
+			return i, fmt.Errorf("bwrap: --%s %s: DEST already has an mqueue mount: %v", flagMqueue, mnt.Destination, unix.EBUSY)
+		}
+	}
+	c.Mounts = append(c.Mounts, mnt)
 	return i + 2, nil
 }
 

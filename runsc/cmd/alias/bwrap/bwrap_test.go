@@ -166,6 +166,26 @@ func TestSandboxOptions(t *testing.T) {
 			},
 		},
 		{
+			name: "Mqueue",
+			cfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeMqueue, Destination: "/dev/mqueue"}},
+				Args:   []string{"ls"},
+			},
+			wantSpec: specs.Spec{
+				Root:    &specs.Root{Path: "rootfs"},
+				Process: &specs.Process{Cwd: "/"},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+					[]specs.Mount{{Type: "mqueue", Destination: "/dev/mqueue"}},
+				),
+				Linux: &specs.Linux{},
+			},
+		},
+		{
 			name: "UIDWithoutUnshareUser",
 			cfg: &bwrapConfig{
 				Env:  os.Environ(),
@@ -650,6 +670,84 @@ func TestParseFlags(t *testing.T) {
 			name:        "MissingDevArg",
 			args:        []string{"--dev"},
 			errContains: "--dev takes 1 argument",
+		},
+		{
+			// --unshare-ipc is not needed: the sandbox always has its own
+			// IPC namespace.
+			name: "Mqueue",
+			args: []string{"--mqueue", "/dev/mqueue", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Args:   []string{"bash"},
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeMqueue, Destination: "/dev/mqueue"}},
+			},
+		},
+		{
+			name: "MultipleMqueue",
+			args: []string{"--unshare-ipc", "--mqueue", "/mq1/", "--mqueue", "/mq2", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeMqueue, Destination: "/mq1"},
+					{Type: sandbox.MountTypeMqueue, Destination: "/mq2"},
+				},
+			},
+		},
+		{
+			name: "MqueueOverTmpfs",
+			args: []string{"--tmpfs", "/mq", "--mqueue", "/mq", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeTmpfs, Destination: "/mq"},
+					{Type: sandbox.MountTypeMqueue, Destination: "/mq"},
+				},
+			},
+		},
+		{
+			name:        "RepeatedMqueue",
+			args:        []string{"--mqueue", "/mq", "--mqueue", "/mq/", "bash"},
+			errContains: "--mqueue /mq: DEST already has an mqueue mount",
+		},
+		{
+			name:        "RepeatedMqueueWithTmpfsBetween",
+			args:        []string{"--mqueue", "/mq", "--tmpfs", "/mq", "--mqueue", "/mq", "bash"},
+			errContains: "--mqueue /mq: DEST already has an mqueue mount",
+		},
+		{
+			name:        "MissingMqueueArg",
+			args:        []string{"--mqueue"},
+			errContains: "--mqueue takes 1 argument",
+		},
+		{
+			name:        "EmptyMqueueDest",
+			args:        []string{"--mqueue", "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			name:        "PermsBeforeMqueue",
+			args:        []string{"--perms", "0700", "--mqueue", "/mq", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			// An mqueue mount at DEST is the directory already.
+			name: "DirOnMqueue",
+			args: []string{"--mqueue", "/mq", "--dir", "/mq", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Args:   []string{"bash"},
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeMqueue, Destination: "/mq"}},
+			},
 		},
 		{
 			name: "CapDrop",

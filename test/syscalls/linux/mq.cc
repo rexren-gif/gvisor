@@ -50,6 +50,8 @@ namespace gvisor {
 namespace testing {
 namespace {
 
+using ::testing::Gt;
+
 // PosixQueue is a RAII class used to automatically clean POSIX message queues.
 class PosixQueue {
  public:
@@ -395,6 +397,42 @@ TEST(MqTest, UnlinkAsFile) {
   // Trying to unlink again should fail.
   EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(ENOENT));
   queue.release();
+}
+
+// Test that mq_unlink(2) removes the queue file from a mounted mqueue
+// filesystem, and that a new queue with the same name replaces it.
+TEST(MqTest, MqUnlinkRemovesFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  const std::string name = "/" + NextTempBasename();
+  const std::string path = JoinPath(dir.path(), name);
+
+  PosixQueue queue1 = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  const struct stat stat1 = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  ASSERT_NO_ERRNO(MqClose(queue1.release()));
+  ASSERT_NO_ERRNO(MqUnlink(name));
+  EXPECT_THAT(Stat(path), PosixErrorIs(ENOENT));
+
+  // A file descriptor that open(2) returned stays usable after mq_unlink(2).
+  char buf[64];
+  EXPECT_THAT(read(fd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(Gt(0)));
+
+  PosixQueue queue2 = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  const struct stat stat2 = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  EXPECT_NE(stat1.st_ino, stat2.st_ino);
+
+  // unlink(2) of the file removes the new queue.
+  ASSERT_NO_ERRNO(UnlinkAt(FileDescriptor(), path, 0));
+  EXPECT_THAT(MqUnlink(name), PosixErrorIs(ENOENT));
+  ASSERT_NO_ERRNO(MqClose(queue2.release()));
 }
 
 // Test read(2) from an empty queue.

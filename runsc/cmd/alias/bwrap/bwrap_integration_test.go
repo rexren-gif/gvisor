@@ -1254,3 +1254,170 @@ func TestArgsAfterSubcommand(t *testing.T) {
 		})
 	}
 }
+
+// mqueueRoundTrip is a python3 program that checks that the POSIX message
+// queue syscalls and the mqueue filesystem at argv[1] show the same queues. It
+// creates a queue with mq_open, checks that a file for it appears under argv[1]
+// and reports an empty queue, removes the file, and checks that mq_open then
+// finds no queue. It does not send messages, because the Sentry does not
+// implement mq_timedsend.
+const mqueueRoundTrip = `
+import ctypes, errno, os, sys
+try:
+    lib = ctypes.CDLL("libc.so.6", use_errno=True)
+    lib.mq_open
+except AttributeError:
+    lib = ctypes.CDLL("librt.so.1", use_errno=True)
+if lib.mq_open(b"/bwrapq", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, None) < 0:
+    sys.exit("mq_open(O_CREAT): " + os.strerror(ctypes.get_errno()))
+path = os.path.join(sys.argv[1], "bwrapq")
+with open(path) as f:
+    info = f.read()
+if not info.startswith("QSIZE:0 "):
+    sys.exit("%s = %r, want QSIZE:0" % (path, info))
+os.unlink(path)
+if lib.mq_open(b"/bwrapq", os.O_RDWR, 0, None) >= 0:
+    sys.exit("mq_open after unlink of %s: queue still exists" % path)
+if ctypes.get_errno() != errno.ENOENT:
+    sys.exit("mq_open after unlink of %s: %s, want ENOENT" % (path, os.strerror(ctypes.get_errno())))
+print("ok")
+`
+
+func TestMqueue(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 is not available: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// check prints "ok" if an mqueue filesystem is mounted at DIR with mode
+	// 1777 and shows the queues of the sandbox's IPC namespace.
+	check := func(dir string) string {
+		return fmt.Sprintf("set -e; "+
+			"grep -q ' %[1]s .* - mqueue ' /proc/self/mountinfo; "+
+			"test \"$(stat -f -c %%t %[1]s)\" = 19800202; "+
+			"test \"$(stat -c %%a %[1]s)\" = 1777; "+
+			"%[2]s -c '%[3]s' %[1]s", dir, python, mqueueRoundTrip)
+	}
+
+	// roDir is the source of a read-only bind mount.
+	roDir := t.TempDir()
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		wantErr   string
+		// emptyHostDir, if set, is a host directory that must still be
+		// empty after the run.
+		emptyHostDir string
+	}{
+		{
+			name: "DevMqueue",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--mqueue", "/dev/mqueue",
+				"--",
+				"/bin/sh", "-c", check("/dev/mqueue"),
+			},
+		},
+		{
+			// --unshare-ipc is a no-op, and a missing DEST is created
+			// along with its parents.
+			name: "NewDest",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--unshare-ipc",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--mqueue", "/mnt/a/mq",
+				"--",
+				"/bin/sh", "-c", check("/mnt/a/mq"),
+			},
+		},
+		{
+			// Every mqueue mount shows the queues of the sandbox's IPC
+			// namespace.
+			name: "TwoDests",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--mqueue", "/dev/mqueue",
+				"--tmpfs", "/mnt",
+				"--mqueue", "/mnt/mq",
+				"--",
+				"/bin/sh", "-c", check("/dev/mqueue") + " >/dev/null; " + check("/mnt/mq"),
+			},
+		},
+		{
+			// The mount point under a read-only bind exists only in the
+			// sandbox. Nothing is created on the host.
+			name: "UnderReadOnlyBind",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--ro-bind", roDir, "/mnt",
+				"--mqueue", "/mnt/mq",
+				"--",
+				"/bin/sh", "-c", check("/mnt/mq"),
+			},
+			emptyHostDir: roDir,
+		},
+		{
+			name: "RepeatedDest",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--mqueue", "/dev/mqueue",
+				"--mqueue", "/dev/mqueue",
+				"--",
+				"/bin/true",
+			},
+			wantErr: "DEST already has an mqueue mount",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := testutil.RunCmd(cmd)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStdout: %s\nStderr: %s", err, stdout.String(), stderr.String())
+			}
+
+			if got := strings.TrimSpace(stdout.String()); got != "ok" {
+				t.Errorf("output = %q, want %q", got, "ok")
+			}
+			if tc.emptyHostDir != "" {
+				entries, err := os.ReadDir(tc.emptyHostDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) != 0 {
+					t.Errorf("host directory %s has entries %v, want none", tc.emptyHostDir, entries)
+				}
+			}
+		})
+	}
+}

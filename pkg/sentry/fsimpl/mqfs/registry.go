@@ -130,7 +130,14 @@ func (r *RegistryImpl) Unlink(ctx context.Context, name string) error {
 	if err := vfs.CheckDeleteSticky(creds, root.Mode(), root.UID(), inode.UID(), inode.GID()); err != nil {
 		return err
 	}
-	return root.Unlink(ctx, name, inode)
+	if err := root.Unlink(ctx, name, inode); err != nil {
+		return err
+	}
+	// root.Unlink removed the queue inode. The dentry cache can still have a
+	// dentry for name. Path lookups do not revalidate this dentry, so remove
+	// it.
+	r.root.InvalidateChild(ctx, name)
+	return nil
 }
 
 // Destroy implements mq.RegistryImpl.Destroy.

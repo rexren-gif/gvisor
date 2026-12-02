@@ -82,11 +82,13 @@ go_test(
     tags = ["requires-kvm"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/bpf",
         "//pkg/cleanup",
         "//pkg/cpuid",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/seccheck/scsdk",
+        "//pkg/seccomp",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fscheckpoint:fscheckpoint_proto_go_proto",

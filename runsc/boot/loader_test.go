@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -412,6 +413,11 @@ type CreateMountTestcase struct {
 	spec specs.Spec
 	// Paths that are expected to exist in the resulting fs.
 	expectedPaths []string
+	// expectedFSTypes maps paths to the filesystem type expected at them.
+	expectedFSTypes map[string]string
+	// mqueueDir, if set, is a path where a POSIX message queue of the root IPC
+	// namespace must show as a file.
+	mqueueDir string
 }
 
 func createMountTestcases() []*CreateMountTestcase {
@@ -523,9 +529,13 @@ func createMountTestcases() []*CreateMountTestcase {
 						Type:        "tmpfs",
 					},
 					{
-						// Unsupported fs type.
 						Destination: "/dev/mqueue",
 						Type:        "mqueue",
+					},
+					{
+						// Unsupported fs type.
+						Destination: "/dev/unsupported",
+						Type:        "unsupported",
 					},
 					{
 						Destination: "/dev/foo",
@@ -537,7 +547,9 @@ func createMountTestcases() []*CreateMountTestcase {
 					},
 				},
 			},
-			expectedPaths: []string{"/proc", "/dev", "/dev/fd-foo", "/dev/foo", "/dev/bar", "/sys"},
+			expectedPaths:   []string{"/proc", "/dev", "/dev/fd-foo", "/dev/mqueue", "/dev/foo", "/dev/bar", "/sys"},
+			expectedFSTypes: map[string]string{"/dev/mqueue": "mqueue"},
+			mqueueDir:       "/dev/mqueue",
 		},
 		{
 			name: "mounts inside mandatory mounts",
@@ -609,6 +621,32 @@ func TestCreateMountNamespace(t *testing.T) {
 
 				if d, err := l.k.VFS().GetDentryAt(ctx, l.root.procArgs.Credentials, target, &vfs.GetDentryOptions{}); err != nil {
 					t.Errorf("expected path %v to exist with spec %v, but got error %v", p, tc.spec, err)
+				} else {
+					if want, ok := tc.expectedFSTypes[p]; ok {
+						if got := d.Mount().Filesystem().FilesystemType().Name(); got != want {
+							t.Errorf("path %v has filesystem type %q, want %q", p, got, want)
+						}
+					}
+					d.DecRef(ctx)
+				}
+			}
+
+			if tc.mqueueDir != "" {
+				const name = "test-queue"
+				opts := mq.OpenOpts{Name: name, Access: mq.ReadWrite, Create: true}
+				qfd, err := l.k.RootIPCNamespace().PosixQueues().FindOrCreate(ctx, opts, 0644, nil)
+				if err != nil {
+					t.Fatalf("FindOrCreate(%q): %v", name, err)
+				}
+				defer qfd.DecRef(ctx)
+				p := filepath.Join(tc.mqueueDir, name)
+				target := &vfs.PathOperation{
+					Root:  root,
+					Start: root,
+					Path:  fspath.Parse(p),
+				}
+				if d, err := l.k.VFS().GetDentryAt(ctx, l.root.procArgs.Credentials, target, &vfs.GetDentryOptions{}); err != nil {
+					t.Errorf("queue %q does not show at %v: %v", name, p, err)
 				} else {
 					d.DecRef(ctx)
 				}

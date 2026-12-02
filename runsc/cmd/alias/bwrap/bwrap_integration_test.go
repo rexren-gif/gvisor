@@ -1559,6 +1559,164 @@ func TestDev(t *testing.T) {
 	}
 }
 
+// TestDevBind checks that device files under a --dev-bind or --dev-bind-try
+// mount work.
+func TestDevBind(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+	for _, dir := range []string{"/mnt", "/opt"} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("bind destination %s is not a directory: %v", dir, err)
+		}
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// workDir holds the mount points of the device mounts below it, so the
+	// gofer does not create them.
+	workDir := t.TempDir()
+	missing := filepath.Join(workDir, "missing")
+	if err := os.Mkdir(filepath.Join(workDir, "dev"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"null", "urandom"} {
+		if err := os.WriteFile(filepath.Join(workDir, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// devCheck succeeds if DIR holds a writable null device and a readable
+	// urandom device.
+	devCheck := func(dir string) string {
+		return fmt.Sprintf("test -c %[1]s/null && echo x > %[1]s/null && "+
+			"test \"$(head -c 4 %[1]s/urandom | wc -c)\" -eq 4", dir)
+	}
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+	}{
+		{
+			// The Sentry's /dev stays at /dev, so a new pseudo-terminal
+			// can be opened.
+			name: "DevAtDev",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--dev-bind", "/dev", "/dev",
+				"--",
+				"/bin/sh", "-c", devCheck("/dev") + " && test \"$(head -c 4 /dev/zero | wc -c)\" -eq 4 && test -L /dev/stdin && exec 3<>/dev/ptmx && echo ok",
+			},
+		},
+		{
+			// runsc parses the leading flags with Go's flag package before
+			// the bwrap parser runs.
+			name: "Leading",
+			bwrapArgs: []string{
+				"--dev-bind", "/dev", "/dev",
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", devCheck("/dev") + " && echo ok",
+			},
+		},
+		{
+			name: "LeadingTry",
+			bwrapArgs: []string{
+				"--dev-bind-try", missing, "/mnt",
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", devCheck("/dev") + " && echo ok",
+			},
+		},
+		{
+			name: "DevDirBelowBind",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--bind", workDir, "/mnt",
+				"--dev-bind", "/dev", "/mnt/dev",
+				"--",
+				"/bin/sh", "-c", devCheck("/mnt/dev") + " && echo ok",
+			},
+		},
+		{
+			name: "DeviceFiles",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--bind", workDir, "/mnt",
+				"--dev-bind", "/dev/null", "/mnt/null",
+				"--dev-bind-try", "/dev/urandom", "/mnt/urandom",
+				"--",
+				"/bin/sh", "-c", devCheck("/mnt") + " && echo ok",
+			},
+		},
+		{
+			// A --dir makes runsc parse the command line again, with the
+			// same result for the device mounts.
+			name: "AfterDir",
+			bwrapArgs: []string{
+				"--ro-bind", "/", "/",
+				"--bind", workDir, "/mnt",
+				"--dir", "/mnt/made",
+				"--dev-bind", "/dev", "/dev",
+				"--dev-bind-try", filepath.Join(workDir, "made"), "/opt",
+				"--",
+				"/bin/sh", "-c", devCheck("/dev") + " && exec 3<>/dev/ptmx && touch /mnt/made/m && test -e /opt/m && echo ok",
+			},
+		},
+		{
+			name: "TryMissingSource",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--tmpfs", "/mnt",
+				"--dev-bind-try", missing, "/mnt/new",
+				"--dev-bind-try", missing, "/dev",
+				"--",
+				"/bin/sh", "-c", devCheck("/dev") + " && test ! -e /mnt/new && echo ok",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{
+				"--root", newRunRootDir(t),
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			if got := strings.TrimSpace(stdout.String()); got != "ok" {
+				t.Errorf("output = %q, want %q\nStderr: %s", got, "ok", stderr.String())
+			}
+		})
+	}
+
+	// A --dev-bind with a missing SRC fails before the sandbox starts.
+	cmd := exec.Command(specutils.ExePath,
+		"--root", newRunRootDir(t), "bwrap",
+		"--ro-bind", "/", "/",
+		"--dev-bind", missing, "/dev",
+		"--", "/bin/true")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := testutil.RunCmd(cmd); err == nil {
+		t.Errorf("runsc bwrap --dev-bind %s /dev succeeded, want error", missing)
+	} else if !strings.Contains(stderr.String(), "Can't find source path") {
+		t.Errorf("runsc bwrap --dev-bind %s /dev stderr = %q, want %q", missing, stderr.String(), "Can't find source path")
+	}
+}
+
 // TestArgsAfterSubcommand checks that the bwrap arguments start after the
 // subcommand name, also when an earlier argument is "bwrap".
 func TestArgsAfterSubcommand(t *testing.T) {

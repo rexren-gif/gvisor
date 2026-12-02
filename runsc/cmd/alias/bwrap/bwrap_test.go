@@ -168,6 +168,34 @@ func TestSandboxOptions(t *testing.T) {
 			},
 		},
 		{
+			// A host root bind without NoDev gets no nodev option.
+			name: "RootBindWithoutNoDev",
+			cfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: "/", Destination: "/mnt", Recursive: true, Private: true, NoSuid: true},
+				},
+				Args: []string{"ls"},
+			},
+			wantSpec: specs.Spec{
+				Root:    &specs.Root{Path: "rootfs"},
+				Process: &specs.Process{Cwd: filepath.Join("/mnt", cwd)},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+					[]specs.Mount{{
+						Type:        "bind",
+						Source:      "/",
+						Destination: "/mnt",
+						Options:     []string{"rbind", "rprivate", "nosuid"},
+					}},
+				),
+				Linux: &specs.Linux{},
+			},
+		},
+		{
 			name: "UIDWithoutUnshareUser",
 			cfg: &bwrapConfig{
 				Env:  os.Environ(),
@@ -1146,6 +1174,130 @@ func TestParseFlags(t *testing.T) {
 			errContains: "Unknown option: --unknown",
 		},
 		{
+			name: "DevBind",
+			args: []string{"--dev-bind", mntSrc, "/mnt", "--dev-bind-try", mntSrc, "/opt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt"},
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/opt"},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// A device file is a valid SRC.
+			name: "DevBindDeviceFile",
+			args: []string{"--dev-bind", "/dev/null", "/null", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "/dev/null", Destination: "/null"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// The host root keeps the other options of a --bind of the host
+			// root, but not nodev.
+			name: "DevBindRoot",
+			args: []string{"--dev-bind", "/", "/mnt", "--dev-bind", "/", "/", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: "/", Destination: "/mnt", Recursive: true, Private: true, NoSuid: true},
+					{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", Recursive: true, Private: true, NoSuid: true},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// The sandbox always has the Sentry's dev and devpts
+			// filesystems at /dev and /dev/pts, so no mount is added.
+			name: "DevBindDev",
+			args: []string{"--dev-bind", "/dev", "/dev", "--dev-bind", "/dev/pts", "/dev/pts/", "--dev-bind-try", mntSrc, "//dev", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// Paths below /dev are bind mounted.
+			name: "DevBindBelowDev",
+			args: []string{"--dev-bind", mntSrc, "/dev/shm", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/dev/shm"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// SRC is checked even when DEST is /dev.
+			name:        "DevBindDevMissingSource",
+			args:        []string{"--dev-bind", mntSrc + "/missing", "/dev", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name:        "DevBindMissingSource",
+			args:        []string{"--dev-bind", mntSrc + "/missing", "/mnt", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name: "DevBindTryMissingSource",
+			args: []string{"--dev-bind-try", mntSrc + "/missing", "/mnt", "--dev-bind-try", mntSrcDangling, "/opt", "--dev-bind-try", mntSrc + "/missing", "/dev", "--tmpfs", "/tmp", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/tmp"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// Only a missing SRC is skipped.
+			name:        "DevBindTryNotDir",
+			args:        []string{"--dev-bind-try", mntSrcFile + "/child", "/mnt", "bash"},
+			errContains: "not a directory",
+		},
+		{
+			name:        "DevBindEmptySource",
+			args:        []string{"--dev-bind", "", "/mnt", "bash"},
+			errContains: "source path is empty",
+		},
+		{
+			name:        "DevBindTryEmptySource",
+			args:        []string{"--dev-bind-try", "", "/mnt", "bash"},
+			errContains: "source path is empty",
+		},
+		{
+			name:        "DevBindEmptyDest",
+			args:        []string{"--dev-bind", mntSrc, "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			name:        "MissingDevBindArgs",
+			args:        []string{"--dev-bind", mntSrc},
+			errContains: "--dev-bind takes 2 arguments",
+		},
+		{
+			name:        "MissingDevBindTryArgs",
+			args:        []string{"--dev-bind-try", mntSrc},
+			errContains: "--dev-bind-try takes 2 arguments",
+		},
+		{
+			name:        "PermsBeforeDevBind",
+			args:        []string{"--perms", "0700", "--dev-bind", mntSrc, "/mnt", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
 			name:        "MissingDirArg",
 			args:        []string{"--dir"},
 			errContains: "--dir takes 1 argument",
@@ -1438,6 +1590,26 @@ func TestBindSource(t *testing.T) {
 				{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755},
 				{Dest: "/opt/sub", Path: "ROOT/real/new/sub", Perms: 0755},
 			},
+		},
+		{
+			// --dev-bind-try finds a SRC that an earlier --dir creates, and
+			// the mount has no nodev.
+			name:       "DevTrySourceFromDir",
+			args:       []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--dev-bind-try", "ROOT/alias/new", "/opt", "--dir", "/opt/sub", "bash"},
+			wantMounts: []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/opt"}},
+			wantHostDirs: []HostDir{
+				{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755},
+				{Dest: "/opt/sub", Path: "ROOT/real/new/sub", Perms: 0755},
+			},
+		},
+		{
+			// The parse that applies each --dir gives the same --dev-bind
+			// mounts as the first parse: the host root gets no nodev, and
+			// DEST /dev or /dev/pts adds no mount.
+			name:         "DevBindAfterDir",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--dev-bind", "/", "/srv", "--dev-bind", "ROOT/real", "/dev", "--dev-bind-try", "ROOT/real/new", "/dev/pts", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "/", Destination: "/srv", Recursive: true, Private: true, NoSuid: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
 		},
 		{
 			// --clearenv sets PWD from the mounts, which include the -try

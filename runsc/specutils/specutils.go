@@ -96,6 +96,14 @@ const (
 	// AnnotationCPUFeatures is the annotation used to control cpu features
 	// that exposed to user apps.
 	AnnotationCPUFeatures = "dev.gvisor.internal.cpufeatures"
+
+	// AnnotationDisableUserNamespaces, when set to a true value (as parsed by
+	// strconv.ParseBool), prevents sandboxed processes from creating user
+	// namespaces: clone(2), clone3(2), and unshare(2) with CLONE_NEWUSER fail
+	// with ENOSPC. It applies to the whole sandbox and is configured from the
+	// spec that creates the sandbox; a subcontainer spec that sets it must
+	// match the sandbox setting.
+	AnnotationDisableUserNamespaces = "dev.gvisor.disable-userns"
 )
 
 // LINT.ThenChange(:Features)
@@ -220,6 +228,9 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 	}
 
 	if _, err := ProductName(spec); err != nil {
+		return err
+	}
+	if _, err := UserNamespacesDisabled(spec); err != nil {
 		return err
 	}
 
@@ -1210,6 +1221,24 @@ func ProductName(spec *specs.Spec) (string, error) {
 	return name, nil
 }
 
+// UserNamespacesDisabled returns true if spec sets
+// AnnotationDisableUserNamespaces to a true value. It returns an error if the
+// value is not a valid bool.
+func UserNamespacesDisabled(spec *specs.Spec) (bool, error) {
+	if spec == nil {
+		return false, nil
+	}
+	val, ok := spec.Annotations[AnnotationDisableUserNamespaces]
+	if !ok {
+		return false, nil
+	}
+	disable, err := strconv.ParseBool(val)
+	if err != nil {
+		return false, fmt.Errorf("annotation %s=%q: %w", AnnotationDisableUserNamespaces, val, err)
+	}
+	return disable, nil
+}
+
 // IsProcFDPath returns true if the path is a numeric procfs/devfd magic link
 // (e.g. /proc/self/fd/3, /proc/thread-self/fd/4, /dev/fd/5).
 func IsProcFDPath(path string) bool {
@@ -1307,6 +1336,7 @@ func Features() *features.Features {
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""
 		annotations[AnnotationCPUFeatures] = ""
+		annotations[AnnotationDisableUserNamespaces] = ""
 		// LINT.ThenChange(:features_annotations)
 		feat.Annotations = annotations
 

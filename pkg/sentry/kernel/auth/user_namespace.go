@@ -49,6 +49,12 @@ type UserNamespace struct {
 	// charged to this namespace. **Not** protected by mu.
 	numUserNamespaces atomicbitops.Int32
 
+	// userNamespacesDisabled is true if no new user namespace may be created
+	// in this namespace or in its descendants. It is independent of
+	// maxUserNamespaces, so /proc/sys/user/max_user_namespaces cannot change
+	// it. Once set, it stays set. **Not** protected by mu.
+	userNamespacesDisabled atomicbitops.Bool
+
 	// mu protects the ID maps, setgroupsAllowed, and inode.
 	//
 	// If mu will be locked in multiple UserNamespaces, it must be locked in
@@ -156,6 +162,23 @@ func (ns *UserNamespace) MaxUserNamespaces() int32 {
 // SetMaxUserNamespaces sets ns's max_user_namespaces limit.
 func (ns *UserNamespace) SetMaxUserNamespaces(max int32) {
 	ns.maxUserNamespaces.Store(max)
+}
+
+// UserNamespacesDisabled reports whether user namespace creation is disabled in
+// ns or in any of its ancestors.
+func (ns *UserNamespace) UserNamespacesDisabled() bool {
+	for cur := ns; cur != nil; cur = cur.parent {
+		if cur.userNamespacesDisabled.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// DisableUserNamespaces prevents the creation of new user namespaces in ns
+// and in all of its descendants. It cannot be undone.
+func (ns *UserNamespace) DisableUserNamespaces() {
+	ns.userNamespacesDisabled.Store(true)
 }
 
 // UserNamespace implements vfs.Namespace.UserNamespace.
@@ -268,10 +291,11 @@ func (c *Credentials) NewChildUserNamespace() (*UserNamespace, error) {
 
 // chargeChild charges a new child namespace to ns and each of its ancestors.
 // If any is already at its max_user_namespaces, it undoes the charges already
-// taken and returns ENOSPC. This mirrors inc_ucount() in Linux.
+// taken and returns ENOSPC. This mirrors inc_ucount() in Linux. It also returns
+// ENOSPC if any has user namespace creation disabled.
 func (ns *UserNamespace) chargeChild() error {
 	for cur := ns; cur != nil; cur = cur.parent {
-		if !cur.tryCharge() {
+		if cur.userNamespacesDisabled.Load() || !cur.tryCharge() {
 			uncharge(ns, cur)
 			return linuxerr.ENOSPC
 		}

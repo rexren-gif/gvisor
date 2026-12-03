@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -535,6 +536,19 @@ func TestSpecInvalid(t *testing.T) {
 			error: "annotation dev.gvisor.dmi.product-name must not be empty",
 		},
 		{
+			name: "invalid disable-userns",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Annotations: map[string]string{
+					AnnotationDisableUserNamespaces: "yes",
+				},
+			},
+			error: "annotation dev.gvisor.disable-userns=\"yes\"",
+		},
+		{
 			name: "sandbox spec",
 			spec: specs.Spec{
 				Hostname: "pod",
@@ -1001,6 +1015,43 @@ func TestProductName(t *testing.T) {
 	}
 	if got, err := ProductName(nil); got != "" || err != nil {
 		t.Errorf("ProductName(nil) = %q, %v, want \"\", nil", got, err)
+	}
+}
+
+func TestUserNamespacesDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		want        bool
+		wantErr     bool
+	}{
+		{name: "unset"},
+		{name: "true", annotations: map[string]string{AnnotationDisableUserNamespaces: "true"}, want: true},
+		{name: "one", annotations: map[string]string{AnnotationDisableUserNamespaces: "1"}, want: true},
+		{name: "false", annotations: map[string]string{AnnotationDisableUserNamespaces: "false"}},
+		{name: "zero", annotations: map[string]string{AnnotationDisableUserNamespaces: "0"}},
+		{name: "empty", annotations: map[string]string{AnnotationDisableUserNamespaces: ""}, wantErr: true},
+		{name: "invalid", annotations: map[string]string{AnnotationDisableUserNamespaces: "yes"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := UserNamespacesDisabled(&specs.Spec{Annotations: tc.annotations})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("UserNamespacesDisabled() error = %v, wantErr = %t", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("UserNamespacesDisabled() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	if got, err := UserNamespacesDisabled(nil); got || err != nil {
+		t.Errorf("UserNamespacesDisabled(nil) = %t, %v, want false, nil", got, err)
+	}
+	feat := Features()
+	if _, ok := feat.Annotations[AnnotationDisableUserNamespaces]; !ok {
+		t.Errorf("Features().Annotations missing %q", AnnotationDisableUserNamespaces)
+	}
+	if slices.Contains(feat.PotentiallyUnsafeConfigAnnotations, AnnotationDisableUserNamespaces) {
+		t.Errorf("Features().PotentiallyUnsafeConfigAnnotations unexpectedly contains %q", AnnotationDisableUserNamespaces)
 	}
 }
 

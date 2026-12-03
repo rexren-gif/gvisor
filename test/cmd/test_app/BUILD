@@ -18,6 +18,7 @@ go_binary(
         "segfault_unsafe.go",
         "state_workload.go",
         "state_workload_fs.go",
+        "userns_unsafe.go",
         "vdso_clock_amd64.s",
         "vdso_clock_arm64.s",
         "vdso_clock_unsafe.go",
@@ -30,6 +31,7 @@ go_binary(
         "//test/syscalls/linux:__pkg__",
     ],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/gvisordetect",
         "//pkg/test/testutil",
         "//pkg/unet",

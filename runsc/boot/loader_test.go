@@ -3314,3 +3314,147 @@ func TestRestoreHostFSAccess(t *testing.T) {
 		})
 	}
 }
+
+func TestLoaderDisableUserNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		want        bool
+	}{
+		{name: "default"},
+		{
+			name:        "false",
+			annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "false"},
+		},
+		{
+			name:        "true",
+			annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			want:        true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testSpec()
+			spec.Annotations = tc.annotations
+			l, cleanup, err := createLoader(testConfig(), spec)
+			if err != nil {
+				t.Fatalf("createLoader() failed: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			if got := l.k.RootUserNamespace().UserNamespacesDisabled(); got != tc.want {
+				t.Errorf("RootUserNamespace().UserNamespacesDisabled() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("no_root_container", func(t *testing.T) {
+		sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
+		fd, err := server.CreateSocket(sock)
+		if err != nil {
+			t.Fatalf("CreateSocket() failed: %v", err)
+		}
+		args := Args{
+			ID:               "no-root",
+			Spec:             &specs.Spec{Annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "true"}},
+			Conf:             testConfig(),
+			ControllerFD:     fd,
+			DevGoferFD:       -1,
+			PodInitConfigFD:  -1,
+			ExecFD:           -1,
+			ProcSelfFD:       procSelfFD,
+			RootfsUpperTarFD: -1,
+			CPUDMALatencyFD:  -1,
+			NoRootContainer:  true,
+		}
+		l, err := New(args)
+		if err != nil {
+			unix.Close(fd)
+			t.Fatalf("New(NoRootContainer) failed: %v", err)
+		}
+		defer l.Destroy()
+		if !l.k.RootUserNamespace().UserNamespacesDisabled() {
+			t.Errorf("RootUserNamespace().UserNamespacesDisabled() = false, want true")
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		spec := testSpec()
+		spec.Annotations = map[string]string{specutils.AnnotationDisableUserNamespaces: "yes"}
+		if _, err := New(Args{Spec: spec}); err == nil || !strings.Contains(err.Error(), specutils.AnnotationDisableUserNamespaces) {
+			t.Fatalf("New() = %v, want error containing %q", err, specutils.AnnotationDisableUserNamespaces)
+		}
+	})
+}
+
+func TestStartSubcontainerDisableUserNamespaces(t *testing.T) {
+	for _, sandboxDisabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sandboxDisabled_%t", sandboxDisabled), func(t *testing.T) {
+			spec := testSpec()
+			if sandboxDisabled {
+				spec.Annotations = map[string]string{specutils.AnnotationDisableUserNamespaces: "true"}
+			}
+			l, cleanup, err := createLoader(testConfig(), spec)
+			if err != nil {
+				t.Fatalf("createLoader() failed: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			for _, tc := range []struct {
+				name        string
+				annotations map[string]string
+				wantErr     string
+			}{
+				{name: "unset"},
+				{
+					name:        "matching",
+					annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: fmt.Sprintf("%t", sandboxDisabled)},
+				},
+				{
+					name:        "conflicting",
+					annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: fmt.Sprintf("%t", !sandboxDisabled)},
+					wantErr:     "conflicts with the sandbox setting",
+				},
+				{
+					name:        "invalid",
+					annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "yes"},
+					wantErr:     specutils.AnnotationDisableUserNamespaces,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					subSpec := testSpec()
+					subSpec.Annotations = tc.annotations
+					err := l.checkDisableUserNamespaces(subSpec, "sub")
+					if tc.wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Errorf("checkDisableUserNamespaces() = %v, want error containing %q", err, tc.wantErr)
+						}
+					} else if err != nil {
+						t.Errorf("checkDisableUserNamespaces() = %v, want nil", err)
+					}
+				})
+			}
+
+			// Verify startSubcontainer rejects a conflicting annotation and
+			// records the container in failedToStart.
+			l.mu.Lock()
+			l.processes[execID{cid: "sub"}] = &execProcess{}
+			l.mu.Unlock()
+			conflictSpec := testSpec()
+			conflictSpec.Annotations = map[string]string{
+				specutils.AnnotationDisableUserNamespaces: fmt.Sprintf("%t", !sandboxDisabled),
+			}
+			err = l.startSubcontainer(conflictSpec, testConfig(), "sub", nil, nil, nil, nil, nil, nil)
+			if err == nil || !strings.Contains(err.Error(), "conflicts with the sandbox setting") {
+				t.Fatalf("startSubcontainer() = %v, want conflict error", err)
+			}
+			l.mu.Lock()
+			_, failed := l.failedToStart["sub"]
+			l.mu.Unlock()
+			if !failed {
+				t.Errorf("failedToStart does not record rejected subcontainer")
+			}
+		})
+	}
+}

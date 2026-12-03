@@ -3389,3 +3389,205 @@ func TestCheckpointRestoreCrossEngineChained(t *testing.T) {
 		})
 	}
 }
+
+// TestDisableUserNamespacesRestore verifies that dev.gvisor.disable-userns
+// survives checkpoint/restore and that a conflicting restore spec is rejected
+// even when restore spec validation is disabled.
+func TestDisableUserNamespacesRestore(t *testing.T) {
+	const enospc = "No space left on device"
+
+	for _, tc := range []struct {
+		name               string
+		checkpointAnnot    map[string]string
+		restoreAnnot       map[string]string
+		ignoreValidation   bool
+		wantRestoreErr     string
+		wantUnshareBlocked bool
+	}{
+		{
+			name:               "DefaultEnabled",
+			wantUnshareBlocked: false,
+		},
+		{
+			name:               "PreservedMatchingAnnotation",
+			checkpointAnnot:    map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			restoreAnnot:       map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			wantUnshareBlocked: true,
+		},
+		{
+			// Restoring with the annotation omitted under ignore mode proves
+			// the saved UserNamespace.userNamespacesDisabled bit enforces
+			// ENOSPC rather than boot.New reading the restore spec.
+			name:               "PreservedOmittedUnderIgnoreValidation",
+			checkpointAnnot:    map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			ignoreValidation:   true,
+			wantUnshareBlocked: true,
+		},
+		{
+			name:             "ConflictFalseToTrueUnderIgnoreValidation",
+			restoreAnnot:     map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			ignoreValidation: true,
+			wantRestoreErr:   "conflicts with the sandbox setting",
+		},
+		{
+			name:             "ConflictTrueToFalseUnderIgnoreValidation",
+			checkpointAnnot:  map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			restoreAnnot:     map[string]string{specutils.AnnotationDisableUserNamespaces: "false"},
+			ignoreValidation: true,
+			wantRestoreErr:   "conflicts with the sandbox setting",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, conf := sleepSpecConf(t)
+			spec.Annotations = tc.checkpointAnnot
+
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+			}
+			cont, err := New(conf, args)
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer cont.Destroy()
+			if err := cont.Start(conf); err != nil {
+				t.Fatalf("error starting container: %v", err)
+			}
+			if err := waitForProcessCount(cont, 1); err != nil {
+				t.Fatalf("timed out waiting for init process: %v", err)
+			}
+
+			if tc.wantUnshareBlocked {
+				out, status, err := executeCombinedOutputWithStatus(conf, cont, nil, "/bin/sh", "-c", "unshare -U true")
+				if err != nil {
+					t.Fatalf("execute before checkpoint failed: %v", err)
+				}
+				if status == 0 || !strings.Contains(string(out), enospc) {
+					t.Fatalf("before checkpoint unshare -U: status=%d out=%q, want non-zero with %q", status, out, enospc)
+				}
+			}
+
+			dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-restore-disable-userns")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp failed: %v", err)
+			}
+			defer os.RemoveAll(dir)
+			if err := os.Chmod(dir, 0777); err != nil {
+				t.Fatalf("error chmoding dir: %v", err)
+			}
+
+			if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+				t.Fatalf("error checkpointing container: %v", err)
+			}
+			cont.Destroy()
+
+			restoreConf := *conf
+			if tc.ignoreValidation {
+				restoreConf.RestoreSpecValidation = config.RestoreSpecValidationIgnore
+			}
+			restoreSpec, _ := sleepSpecConf(t)
+			restoreSpec.Annotations = tc.restoreAnnot
+			_, restoreBundleDir, restoreCleanup, err := testutil.SetupContainer(restoreSpec, &restoreConf)
+			if err != nil {
+				t.Fatalf("error setting up restore container: %v", err)
+			}
+			defer restoreCleanup()
+
+			restoreArgs := Args{
+				ID:        args.ID,
+				Spec:      restoreSpec,
+				BundleDir: restoreBundleDir,
+			}
+			cont2, err := New(&restoreConf, restoreArgs)
+			if err != nil {
+				t.Fatalf("error creating restored container: %v", err)
+			}
+			defer cont2.Destroy()
+			err = cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+			if tc.wantRestoreErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantRestoreErr) {
+					t.Fatalf("Restore() = %v, want error containing %q", err, tc.wantRestoreErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("error restoring container: %v", err)
+			}
+			if err := waitForProcessCount(cont2, 1); err != nil {
+				t.Fatalf("timed out waiting for restored init process: %v", err)
+			}
+
+			out, status, err := executeCombinedOutputWithStatus(&restoreConf, cont2, nil, "/bin/sh", "-c", "unshare -U true")
+			if err != nil {
+				t.Fatalf("execute after restore failed: %v", err)
+			}
+			if tc.wantUnshareBlocked {
+				if status == 0 || !strings.Contains(string(out), enospc) {
+					t.Errorf("after restore unshare -U: status=%d out=%q, want non-zero with %q", status, out, enospc)
+				}
+			} else if status != 0 {
+				t.Errorf("after restore unshare -U: status=%d out=%q, want 0", status, out)
+			}
+		})
+	}
+
+	t.Run("MultiContainerSubcontainerConflictUnderIgnoreValidation", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		setupTestRootDir(t, conf)
+
+		dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-restore-disable-userns-multi")
+		if err != nil {
+			t.Fatalf("os.MkdirTemp() failed: %v", err)
+		}
+		defer os.RemoveAll(dir)
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatalf("error chmoding dir: %v", err)
+		}
+
+		podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+		conts, cleanup, err := startContainers(conf, podSpecs, ids)
+		if err != nil {
+			t.Fatalf("startContainers() failed: %v", err)
+		}
+		defer cleanup()
+		if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+			t.Fatalf("Checkpoint() failed: %v", err)
+		}
+		conts[0].Destroy()
+
+		restoreConf := *conf
+		restoreConf.RestoreSpecValidation = config.RestoreSpecValidationIgnore
+		newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+		podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+		podSpecs[1].Annotations[specutils.AnnotationDisableUserNamespaces] = "true"
+
+		restored := make([]*Container, 0, len(podSpecs))
+		for i, spec := range podSpecs {
+			bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+			if err != nil {
+				t.Fatalf("SetupBundleDir() failed: %v", err)
+			}
+			defer cleanupBundle()
+			c, err := New(&restoreConf, Args{ID: newIDs[i], Spec: spec, BundleDir: bundle, CheckpointDirPath: dir})
+			if err != nil {
+				t.Fatalf("New() container %d failed: %v", i, err)
+			}
+			defer c.Destroy()
+			restored = append(restored, c)
+		}
+		if err := restored[0].Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatalf("Restore() root container failed: %v", err)
+		}
+		err = restored[1].Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+		if err == nil || !strings.Contains(err.Error(), "conflicts with the sandbox setting") {
+			t.Errorf("Restore() conflicting subcontainer = %v, want conflict error", err)
+		}
+	})
+}

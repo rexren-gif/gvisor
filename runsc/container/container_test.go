@@ -978,6 +978,218 @@ func TestProductName(t *testing.T) {
 	}
 }
 
+// TestDisableUserNamespaces checks that dev.gvisor.disable-userns prevents
+// creating user namespaces in the sandbox, rejects invalid values, and
+// enforces consistency for subcontainers.
+func TestDisableUserNamespaces(t *testing.T) {
+	const enospc = "No space left on device"
+
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("error finding test_app: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		script      string
+		wantOutput  []string
+	}{
+		{
+			name: "Default",
+			script: "unshare -U true 2>&1; echo rc=$?; " +
+				app + " userns-check; " +
+				"test -r /proc/self/status && echo ok",
+			wantOutput: []string{
+				"rc=0",
+				"userns-check=enabled",
+				"ok",
+			},
+		},
+		{
+			name:        "False",
+			annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "false"},
+			script: "unshare -U true 2>&1; echo rc=$?; " +
+				app + " userns-check; " +
+				"test -r /proc/self/status && echo ok",
+			wantOutput: []string{
+				"rc=0",
+				"userns-check=enabled",
+				"ok",
+			},
+		},
+		{
+			// Even after writing a positive value to
+			// /proc/sys/user/max_user_namespaces with CAP_SYS_RESOURCE,
+			// creating a user namespace must still fail with ENOSPC.
+			name:        "True",
+			annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+			script: "out1=$(unshare -U true 2>&1); echo \"first:$?:$out1\"; " +
+				"echo 0 > /proc/sys/user/max_user_namespaces && echo 100 > /proc/sys/user/max_user_namespaces && echo \"max=$(cat /proc/sys/user/max_user_namespaces)\"; " +
+				"out2=$(unshare -U true 2>&1); echo \"second:$?:$out2\"; " +
+				app + " userns-check -expect-disabled; " +
+				"test -r /proc/self/status && echo ok",
+			wantOutput: []string{
+				"max=100",
+				"userns-check=disabled",
+				"ok",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := os.MkdirTemp(testutil.TmpDir(), "disable-userns")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp() failed: %v", err)
+			}
+			defer os.RemoveAll(dir)
+			out := filepath.Join(dir, "out")
+
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "("+tc.script+") > "+out+" 2>&1")
+			spec.Annotations = tc.annotations
+			conf := testutil.TestConfig(t)
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+				Attached:  true,
+			}
+			ws, err := Run(conf, args)
+			if err != nil {
+				t.Fatalf("running container: %v", err)
+			}
+			if !ws.Exited() || ws.ExitStatus() != 0 {
+				t.Fatalf("container failed, waitStatus: %v", ws)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) failed: %v", out, err)
+			}
+			for _, want := range tc.wantOutput {
+				if !strings.Contains(string(got), want) {
+					t.Errorf("output = %q, want it to contain %q", got, want)
+				}
+			}
+			if tc.name == "True" {
+				for _, prefix := range []string{"first:1:", "second:1:"} {
+					matched := false
+					for _, line := range strings.Split(string(got), "\n") {
+						if strings.HasPrefix(line, prefix) && strings.Contains(line, enospc) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						t.Errorf("output = %q, want line with prefix %q containing %q", got, prefix, enospc)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("Invalid", func(t *testing.T) {
+		spec := testutil.NewSpecWithArgs("/bin/true")
+		spec.Annotations = map[string]string{specutils.AnnotationDisableUserNamespaces: "yes"}
+		conf := testutil.TestConfig(t)
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		defer cleanup()
+
+		if _, err := specutils.ReadSpec(bundleDir, specutils.SpecOpts{Conf: conf}); err == nil || !strings.Contains(err.Error(), specutils.AnnotationDisableUserNamespaces) {
+			t.Errorf("ReadSpec() = %v, want error containing %q", err, specutils.AnnotationDisableUserNamespaces)
+		}
+
+		args := Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+			Attached:  true,
+		}
+		if _, err := Run(conf, args); err == nil {
+			t.Errorf("Run() succeeded with invalid annotation, want error")
+		}
+	})
+
+	t.Run("SubcontainerDisableUsernsTrue", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		setupTestRootDir(t, conf)
+
+		specsList, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd, sleepCmd)
+		specsList[0].Annotations[specutils.AnnotationDisableUserNamespaces] = "true"
+		// specsList[1]: annotation omitted (inherits disabled).
+		// specsList[2]: matching annotation "true".
+		specsList[2].Annotations[specutils.AnnotationDisableUserNamespaces] = "true"
+		// specsList[3]: conflicting annotation "false" (rejected).
+		specsList[3].Annotations[specutils.AnnotationDisableUserNamespaces] = "false"
+
+		containers, cleanup, err := startContainers(conf, specsList[:3], ids[:3])
+		if err != nil {
+			t.Fatalf("startContainers() failed: %v", err)
+		}
+		defer cleanup()
+
+		for _, idx := range []int{1, 2} {
+			out, status, err := executeCombinedOutputWithStatus(conf, containers[idx], nil, "/bin/sh", "-c", "unshare -U true")
+			if err != nil {
+				t.Fatalf("subcontainer %d execute failed: %v", idx, err)
+			}
+			if status == 0 || !strings.Contains(string(out), enospc) {
+				t.Errorf("subcontainer %d unshare -U: status=%d out=%q, want non-zero with %q", idx, status, out, enospc)
+			}
+		}
+
+		// Starting a subcontainer with a conflicting annotation must fail.
+		bundleDir, cleanupBundle, err := testutil.SetupBundleDir(specsList[3])
+		if err != nil {
+			t.Fatalf("SetupBundleDir() failed: %v", err)
+		}
+		defer cleanupBundle()
+		conflictCont, err := New(conf, Args{ID: ids[3], Spec: specsList[3], BundleDir: bundleDir})
+		if err != nil {
+			t.Fatalf("New() conflicting subcontainer failed: %v", err)
+		}
+		defer conflictCont.Destroy()
+		if err := conflictCont.Start(conf); err == nil || !strings.Contains(err.Error(), "conflicts with the sandbox setting") {
+			t.Errorf("Start() conflicting subcontainer = %v, want conflict error", err)
+		}
+	})
+
+	t.Run("SubcontainerDisableUsernsFalseConflict", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		setupTestRootDir(t, conf)
+
+		specsList, ids := createSpecs(sleepCmd, sleepCmd)
+		specsList[1].Annotations[specutils.AnnotationDisableUserNamespaces] = "true"
+
+		_, cleanup, err := startContainers(conf, specsList[:1], ids[:1])
+		if err != nil {
+			t.Fatalf("startContainers() root failed: %v", err)
+		}
+		defer cleanup()
+
+		bundleDir, cleanupBundle, err := testutil.SetupBundleDir(specsList[1])
+		if err != nil {
+			t.Fatalf("SetupBundleDir() failed: %v", err)
+		}
+		defer cleanupBundle()
+		conflictCont, err := New(conf, Args{ID: ids[1], Spec: specsList[1], BundleDir: bundleDir})
+		if err != nil {
+			t.Fatalf("New() conflicting subcontainer failed: %v", err)
+		}
+		defer conflictCont.Destroy()
+		if err := conflictCont.Start(conf); err == nil || !strings.Contains(err.Error(), "conflicts with the sandbox setting") {
+			t.Errorf("Start() conflicting subcontainer = %v, want conflict error", err)
+		}
+	})
+}
+
 // Test the we can execute the application with different path formats.
 func TestExePath(t *testing.T) {
 	// Create two directories that will be prepended to PATH.
@@ -6209,6 +6421,14 @@ func TestSpecValidation(t *testing.T) {
 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
 				spec.Annotations = map[string]string{specutils.AnnotationProductName: "checkpoint product"}
 				restoreSpec.Annotations = map[string]string{specutils.AnnotationProductName: "restore product"}
+			},
+			wantErr: "\"Annotations\" does not match across checkpoint restore",
+		},
+		{
+			name: "DisableUserNamespacesAnnotationFail",
+			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+				spec.Annotations = map[string]string{specutils.AnnotationDisableUserNamespaces: "true"}
+				restoreSpec.Annotations = map[string]string{specutils.AnnotationDisableUserNamespaces: "false"}
 			},
 			wantErr: "\"Annotations\" does not match across checkpoint restore",
 		},

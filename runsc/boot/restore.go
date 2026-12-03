@@ -587,6 +587,11 @@ func (r *restorer) restore(l *Loader) error {
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
 		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
 	}
+	for _, cont := range r.containers {
+		if err := l.checkDisableUserNamespaces(cont.spec, cont.cid); err != nil {
+			return err
+		}
+	}
 
 	if r.asyncMFLoader != nil {
 		if r.background {

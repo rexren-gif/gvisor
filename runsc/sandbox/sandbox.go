@@ -986,7 +986,10 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 	// directories.
 	conn.CheckFiles = nil
 	method := sentryapi.ContMgrExecuteAsync
-	if len(args.SeccompFilters) > 0 {
+	switch {
+	case args.UntraceableInit:
+		method = sentryapi.ContMgrExecuteAsyncWithUntraceableInit
+	case len(args.SeccompFilters) > 0:
 		method = sentryapi.ContMgrExecuteAsyncWithSeccomp
 	}
 	var pid int32

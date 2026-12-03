@@ -73,14 +73,19 @@ type ExecArgs struct {
 	// SeccompFilter is an optional seccomp filter to install on the new
 	// process.
 	SeccompFilter *kernel.SyscallFilter
+
+	// ContainerInit is the init process of the container. It must be set if
+	// UntraceableInit is true. execAsync makes it untraceable right before the
+	// new process starts.
+	ContainerInit *kernel.ThreadGroup `json:"-"`
 }
 
-// Exec runs a new task. It does not support args.SeccompFilters: a Sentry
-// that does not know the field ignores it, so only a control method that such
-// a Sentry does not have may take it.
+// Exec runs a new task. It does not support args.SeccompFilters or
+// args.UntraceableInit: a Sentry that does not know those fields ignores them,
+// so only a control method that such a Sentry does not have may take them.
 func (proc *Proc) Exec(args *ExecArgs, waitStatus *uint32) error {
-	if len(args.SeccompFilters) > 0 {
-		return fmt.Errorf("Proc.Exec does not support seccomp filters")
+	if len(args.SeccompFilters) > 0 || args.UntraceableInit {
+		return fmt.Errorf("Proc.Exec does not support seccomp filters or UntraceableInit")
 	}
 	newTG, _, _, err := proc.execAsync(args)
 	if err != nil {
@@ -104,6 +109,9 @@ func ExecAsync(proc *Proc, args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID
 // TTYFileOperations that wraps the TTY is also returned.
 func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
 	filters, err := compileSeccompFilters(args.SeccompFilter, args.SeccompFilters)
+	if err == nil && args.UntraceableInit && args.ContainerInit == nil {
+		err = fmt.Errorf("UntraceableInit requires a container")
+	}
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -256,6 +264,10 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 
 	if err := tg.Leader().AppendSyscallFilters(filters, true); err != nil {
 		return nil, 0, nil, fmt.Errorf("appending seccomp filters: %w", err)
+	}
+
+	if args.UntraceableInit {
+		args.ContainerInit.DenyPtraceAttach()
 	}
 
 	// Start the newly created process.

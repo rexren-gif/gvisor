@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
@@ -739,5 +740,101 @@ func TestMountDirectory(t *testing.T) {
 	case n := <-mountFiles:
 		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
 	default:
+	}
+}
+
+func (cm *containerManager) ExecuteAsync(args *controlapi.ExecArgs, pid *int32) error {
+	defer args.Close()
+	cm.execMethod <- sentryapi.ContMgrExecuteAsync
+	*pid = 42
+	return nil
+}
+
+func (cm *containerManager) ExecuteAsyncWithSeccomp(args *controlapi.ExecArgs, pid *int32) error {
+	defer args.Close()
+	cm.execMethod <- sentryapi.ContMgrExecuteAsyncWithSeccomp
+	*pid = 43
+	return nil
+}
+
+// TestExecuteMethodSelection checks that Sandbox.Execute dispatches to the
+// right control RPC method and fails closed when the Sentry does not implement
+// ExecuteAsyncWithUntraceableInit.
+func TestExecuteMethodSelection(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create(%q) failed: %v", socketPath, err)
+	}
+	t.Cleanup(func() { server.Stop(0) })
+	execMethod := make(chan string, 4)
+	server.Register(&containerManager{execMethod: execMethod})
+	server.StartServing()
+
+	s := &Sandbox{ControlSocketPath: socketPath}
+	conf := &config.Config{}
+
+	for _, tc := range []struct {
+		name       string
+		args       *controlapi.ExecArgs
+		wantMethod string
+		wantPID    int32
+		wantErr    string
+	}{
+		{
+			name:       "Plain",
+			args:       &controlapi.ExecArgs{Filename: "/bin/true"},
+			wantMethod: sentryapi.ContMgrExecuteAsync,
+			wantPID:    42,
+		},
+		{
+			name:       "SeccompOnly",
+			args:       &controlapi.ExecArgs{Filename: "/bin/true", SeccompFilters: [][]byte{{1}}},
+			wantMethod: sentryapi.ContMgrExecuteAsyncWithSeccomp,
+			wantPID:    43,
+		},
+		{
+			name:    "UntraceableInitUnsupported",
+			args:    &controlapi.ExecArgs{Filename: "/bin/true", UntraceableInit: true},
+			wantErr: "does not support " + sentryapi.ContMgrExecuteAsyncWithUntraceableInit,
+		},
+		{
+			name: "UntraceableInitAndSeccompUnsupported",
+			args: &controlapi.ExecArgs{
+				Filename:        "/bin/true",
+				SeccompFilters:  [][]byte{{1}},
+				UntraceableInit: true,
+			},
+			wantErr: "does not support " + sentryapi.ContMgrExecuteAsyncWithUntraceableInit,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pid, err := s.Execute(conf, tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("Execute() = (%d, %v), want error containing %q", pid, err, tc.wantErr)
+				}
+				select {
+				case m := <-execMethod:
+					t.Errorf("control server unexpectedly received %s", m)
+				default:
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Execute() failed: %v", err)
+			}
+			if pid != tc.wantPID {
+				t.Errorf("Execute() pid = %d, want %d", pid, tc.wantPID)
+			}
+			select {
+			case got := <-execMethod:
+				if got != tc.wantMethod {
+					t.Errorf("control server received %s, want %s", got, tc.wantMethod)
+				}
+			default:
+				t.Errorf("control server received no call, want %s", tc.wantMethod)
+			}
+		})
 	}
 }

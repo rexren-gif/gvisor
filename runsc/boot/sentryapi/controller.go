@@ -92,6 +92,10 @@ const ContMgrExecuteAsync = "containerManager.ExecuteAsync"
 // container.
 const ContMgrExecuteAsyncWithSeccomp = "containerManager.ExecuteAsyncWithSeccomp"
 
+// ContMgrExecuteAsyncWithUntraceableInit executes a command in a container
+// and makes the init process of the container untraceable.
+const ContMgrExecuteAsyncWithUntraceableInit = "containerManager.ExecuteAsyncWithUntraceableInit"
+
 // ContMgrCheckpoint checkpoints a container.
 const ContMgrCheckpoint = "containerManager.Checkpoint"
 

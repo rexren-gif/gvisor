@@ -92,6 +92,15 @@ type ExecArgs struct {
 	// ignores it, so only a control method that such a Sentry does not have
 	// takes it.
 	SeccompFilters [][]byte
+
+	// UntraceableInit makes the init process of the container untraceable
+	// right before the process starts: no process in another thread group can
+	// access it in ptrace attach mode after that. This cannot be undone, and
+	// does not detach an existing tracer or revoke already-open /proc/[pid]/mem
+	// descriptors. The container's init must be PID 1 of its PID namespace. A
+	// Sentry that does not know this field ignores it, so only a control method
+	// that such a Sentry does not have takes it.
+	UntraceableInit bool
 }
 
 // String prints the arguments as a string.

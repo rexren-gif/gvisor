@@ -37,6 +37,9 @@ type containerManager struct {
 	// mountFiles receives the number of files of each Mount call.
 	mountFiles chan<- int
 
+	// execMethod receives the control RPC method name of each ExecuteAsync* call.
+	execMethod chan<- string
+
 	// lateZero delays a zero-valued first reply until another export completes.
 	lateZero <-chan struct{}
 

@@ -82,6 +82,10 @@ type Exec struct {
 	// seccompFDs are host file descriptors, each holding a seccomp filter to
 	// install on the process. See controlapi.ExecArgs.SeccompFilters.
 	seccompFDs stringSlice
+
+	// untraceableInit makes the init process of the container untraceable.
+	// See controlapi.ExecArgs.UntraceableInit.
+	untraceableInit bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -129,6 +133,7 @@ func (ex *Exec) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&ex.execFD, "exec-fd", -1, "host file descriptor used for program execution")
 	f.StringVar(&ex.execPath, "exec-path", "", "path of the program to execute; if unset, it is resolved from argv[0]. Mutually exclusive with --exec-fd")
 	f.BoolVar(&ex.newPIDNS, "new-pidns", false, "run the process as PID 1 of a new PID namespace; when it exits, all processes left in that namespace are killed")
+	f.BoolVar(&ex.untraceableInit, "untraceable-init", false, "advanced: before the process starts, make the init process of the container untraceable permanently: no other process can ptrace it, open its /proc/[pid]/mem or use process_vm_readv/writev or pidfd_getfd on it (existing tracers and already-open /proc/[pid]/mem descriptors are not revoked). Requires the container init to be PID 1 of its PID namespace. Use it only when the init process is a placeholder")
 	f.Var(&ex.seccompFDs, "seccomp-fd", "host file descriptor of a classic BPF seccomp filter (struct sock_filter array in host byte order). runsc exec reads it to end of file and closes it, then installs the filter on the process before the process starts and sets no_new_privs. The filter applies only to the process and its descendants (can be supplied multiple times)")
 }
 
@@ -161,6 +166,7 @@ func (ex *Exec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Fatalf("parsing process spec: %v", err)
 	}
 	e.NewPIDNamespace = ex.newPIDNS
+	e.UntraceableInit = ex.untraceableInit
 	seccompFDs, err := ex.parseSeccompFDs()
 	if err != nil {
 		util.Fatalf("%v", err)

@@ -331,8 +331,8 @@ func (cm *containerManager) DestroySubcontainer(cid *string, _ *struct{}) error 
 // ExecuteAsync starts running a command on a created or running sandbox. It
 // returns the PID of the new process.
 func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) error {
-	if len(args.SeccompFilters) > 0 {
-		return fmt.Errorf("containerManager.ExecuteAsync does not support seccomp filters")
+	if len(args.SeccompFilters) > 0 || args.UntraceableInit {
+		return fmt.Errorf("containerManager.ExecuteAsync does not support seccomp filters or UntraceableInit")
 	}
 	return cm.executeAsync(args, pid)
 }
@@ -342,6 +342,17 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 // Sentry without support for ExecArgs.SeccompFilters does not have this
 // method: the call then fails rather than run the command without filters.
 func (cm *containerManager) ExecuteAsyncWithSeccomp(args *control.ExecArgs, pid *int32) error {
+	if args.UntraceableInit {
+		return fmt.Errorf("containerManager.ExecuteAsyncWithSeccomp does not support UntraceableInit")
+	}
+	return cm.executeAsync(args, pid)
+}
+
+// ExecuteAsyncWithUntraceableInit is ExecuteAsync for a command with
+// ExecArgs.UntraceableInit, and seccomp filters if any. A Sentry without
+// support for ExecArgs.UntraceableInit does not have this method, so that the
+// call fails rather than leave the init process traceable.
+func (cm *containerManager) ExecuteAsyncWithUntraceableInit(args *control.ExecArgs, pid *int32) error {
 	return cm.executeAsync(args, pid)
 }
 

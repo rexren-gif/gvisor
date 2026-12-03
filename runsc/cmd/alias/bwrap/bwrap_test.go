@@ -18,6 +18,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,6 +77,10 @@ func TestSandboxOptions(t *testing.T) {
 		}
 		return result
 	}
+
+	// stage is where the sandbox prepares the layers of an overlay that
+	// comes right after the tmpfs root and the default mounts.
+	stage := "/.gvisor-overlay/" + strconv.Itoa(1+len(defaultMounts))
 
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -174,6 +179,55 @@ func TestSandboxOptions(t *testing.T) {
 				Args: []string{"ls"},
 			},
 			errContains: "--uid requires --unshare-user",
+		},
+		{
+			// The layers become read-only binds that the overlay mount names,
+			// and a later mount at the same destination stays after it.
+			name: "Overlay",
+			cfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{"/l1", "/l2"}, Upper: "/rw"},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/mnt"},
+				},
+				Args: []string{"ls"},
+			},
+			wantSpec: specs.Spec{
+				Root:    &specs.Root{Path: "rootfs"},
+				Process: &specs.Process{Cwd: "/"},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+					[]specs.Mount{
+						{Type: "bind", Source: "/l1", Destination: stage + "/0", Options: []string{"ro", "nosuid", "nodev"}},
+						{Type: "bind", Source: "/l2", Destination: stage + "/1", Options: []string{"ro", "nosuid", "nodev"}},
+						{Type: "bind", Source: "/rw", Destination: stage + "/upper", Options: []string{"nosuid", "nodev"}},
+						{Type: "overlay", Source: "overlay", Destination: "/mnt", Options: []string{
+							"dev.gvisor.overlay.lower=" + stage + "/0",
+							"dev.gvisor.overlay.lower=" + stage + "/1",
+							"dev.gvisor.overlay.upper=" + stage + "/upper",
+						}},
+						{Type: "tmpfs", Destination: "/mnt"},
+					},
+				),
+				Linux: &specs.Linux{},
+			},
+		},
+		{
+			name: "OverlayWithRootBind",
+			cfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", ReadOnly: true},
+					{Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{"/l1"}},
+				},
+				Args: []string{"ls"},
+			},
+			errContains: "overlay options together with a bind mount at /",
 		},
 	}
 
@@ -1015,6 +1069,690 @@ func TestParseFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParseOverlay checks the parsing of --overlay-src and of the options
+// that mount its layers.
+func TestParseOverlay(t *testing.T) {
+	dir := t.TempDir()
+	l1 := filepath.Join(dir, "l1")
+	l2 := filepath.Join(dir, "l2")
+	rw := filepath.Join(dir, "rw")
+	work := filepath.Join(dir, "work")
+	l1Sub := filepath.Join(l1, "sub")
+	rwSub := filepath.Join(rw, "sub")
+	for _, d := range []string{l1, l1Sub, l1 + "x", l2, rw, rwSub, work} {
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l2Link := filepath.Join(dir, "l2link")
+	if err := os.Symlink(l2, l2Link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing")
+	workLink := filepath.Join(dir, "worklink")
+	if err := os.Symlink(rw, workLink); err != nil {
+		t.Fatal(err)
+	}
+	wantCfg := func(mounts ...sandbox.Mount) *bwrapConfig {
+		return &bwrapConfig{Env: os.Environ(), UID: -1, GID: -1, Mounts: mounts, Args: []string{"bash"}}
+	}
+	overlay := func(dst string, layers ...string) sandbox.Mount {
+		return sandbox.Mount{Type: sandbox.MountTypeOverlay, Destination: dst, Lowers: layers, NoSuid: true}
+	}
+
+	// Relative sources resolve against the working directory.
+	t.Chdir(dir)
+
+	tests := []struct {
+		name        string
+		args        []string
+		wantCfg     *bwrapConfig
+		errContains string
+	}{
+		{
+			name:    "TmpOverlay",
+			args:    []string{"--overlay-src", l1, "--tmp-overlay", "/mnt/", "bash"},
+			wantCfg: wantCfg(overlay("/mnt", l1)),
+		},
+		{
+			name:    "TmpOverlayTwoLayers",
+			args:    []string{"--overlay-src", "l1", "--overlay-src", l2 + "/", "--tmp-overlay", "/mnt", "bash"},
+			wantCfg: wantCfg(overlay("/mnt", l1, l2)),
+		},
+		{
+			name: "RoOverlay",
+			args: []string{"--overlay-src", l1, "--overlay-src", l2, "--ro-overlay", "/mnt", "bash"},
+			wantCfg: wantCfg(sandbox.Mount{
+				Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{l1, l2}, ReadOnly: true, NoSuid: true,
+			}),
+		},
+		{
+			name: "Overlay",
+			args: []string{"--overlay-src", l1, "--overlay", "rw", work, "/mnt", "bash"},
+			wantCfg: wantCfg(sandbox.Mount{
+				Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{l1}, Upper: rw, NoSuid: true,
+			}),
+		},
+		{
+			// Each overlay option takes the layers given since the one before.
+			name: "TwoOverlays",
+			args: []string{
+				"--overlay-src", l1, "--tmp-overlay", "/a",
+				"--overlay-src", l2, "--overlay-src", l1, "--tmp-overlay", "/b",
+				"--tmpfs", "/b", "bash",
+			},
+			wantCfg: wantCfg(
+				overlay("/a", l1),
+				overlay("/b", l2, l1),
+				sandbox.Mount{Type: sandbox.MountTypeTmpfs, Destination: "/b"},
+			),
+		},
+		{
+			// WORKDIR may be in a source; runsc does not use it.
+			name: "WorkdirInSource",
+			args: []string{"--overlay-src", l1, "--overlay", rw, l1Sub, "/mnt", "bash"},
+			wantCfg: wantCfg(sandbox.Mount{
+				Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{l1}, Upper: rw, NoSuid: true,
+			}),
+		},
+		{
+			name:        "RWSRCUnderRootLayer",
+			args:        []string{"--overlay-src", "/", "--overlay", rw, work, "/mnt", "bash"},
+			errContains: "overlap",
+		},
+		{
+			name:        "SameSourceTwice",
+			args:        []string{"--overlay-src", l1, "--overlay-src", l1, "--ro-overlay", "/mnt", "--", "bash"},
+			errContains: "overlap",
+		},
+		{
+			name:        "SourceInSource",
+			args:        []string{"--overlay-src", l1Sub, "--overlay-src", l1, "--ro-overlay", "/mnt", "--", "bash"},
+			errContains: "overlap",
+		},
+		{
+			name:        "SourceLinksToSource",
+			args:        []string{"--overlay-src", l2, "--overlay-src", l2Link, "--ro-overlay", "/mnt", "--", "bash"},
+			errContains: "overlap",
+		},
+		{
+			name:        "RWSRCInSource",
+			args:        []string{"--overlay-src", l1, "--overlay", l1Sub, work, "/mnt", "bash"},
+			errContains: "overlap",
+		},
+		{
+			name:        "RWSRCIsSource",
+			args:        []string{"--overlay-src", l1, "--overlay-src", rw, "--overlay", rw, work, "/mnt", "bash"},
+			errContains: "overlap",
+		},
+		{
+			// A shared path prefix that is not a parent is no overlap.
+			name:    "SourcesWithCommonPrefix",
+			args:    []string{"--overlay-src", l1, "--overlay-src", l1 + "x", "--ro-overlay", "/mnt", "--", "bash"},
+			wantCfg: wantCfg(sandbox.Mount{Type: sandbox.MountTypeOverlay, Destination: "/mnt", Lowers: []string{l1, l1 + "x"}, ReadOnly: true, NoSuid: true}),
+		},
+		{
+			name:        "RoOverlayOneLayer",
+			args:        []string{"--overlay-src", l1, "--ro-overlay", "/mnt", "bash"},
+			errContains: "--ro-overlay needs 2 or more --overlay-src",
+		},
+		{
+			name:        "TmpOverlayNoLayers",
+			args:        []string{"--tmp-overlay", "/mnt", "bash"},
+			errContains: "--tmp-overlay needs 1 or more --overlay-src",
+		},
+		{
+			name:        "OverlayNoLayers",
+			args:        []string{"--overlay", rw, work, "/mnt", "bash"},
+			errContains: "--overlay needs 1 or more --overlay-src",
+		},
+		{
+			// The layers of one overlay option do not carry over to the next.
+			name:        "LayersUsedUp",
+			args:        []string{"--overlay-src", l1, "--overlay-src", l2, "--ro-overlay", "/a", "--ro-overlay", "/b", "bash"},
+			errContains: "--ro-overlay needs 2 or more --overlay-src",
+		},
+		{
+			name:        "SourceBeforeOtherOption",
+			args:        []string{"--overlay-src", l1, "--tmpfs", "/x", "--tmp-overlay", "/mnt", "bash"},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "SourceBeforePerms",
+			args:        []string{"--overlay-src", l1, "--perms", "0700", "--tmp-overlay", "/mnt", "bash"},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "SourceBeforeCommand",
+			args:        []string{"--overlay-src", l1, "bash"},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "SourceBeforeDelimiter",
+			args:        []string{"--overlay-src", l1, "--", "bash"},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "SourceAtEnd",
+			args:        []string{"--overlay-src", l1},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "MissingSource",
+			args:        []string{"--overlay-src", missing, "--tmp-overlay", "/mnt", "bash"},
+			errContains: "Can't find source path " + missing,
+		},
+		{
+			name:        "EmptySource",
+			args:        []string{"--overlay-src", "", "--tmp-overlay", "/mnt", "bash"},
+			errContains: "the path is empty",
+		},
+		{
+			name:        "EmptyRWSRC",
+			args:        []string{"--overlay-src", l1, "--overlay", "", work, "/mnt", "bash"},
+			errContains: "the path is empty",
+		},
+		{
+			name:        "EmptyWorkdir",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, "", "/mnt", "bash"},
+			errContains: "the path is empty",
+		},
+		{
+			name:        "FileSource",
+			args:        []string{"--overlay-src", file, "--tmp-overlay", "/mnt", "bash"},
+			errContains: file + ": not a directory",
+		},
+		{
+			name:        "MissingRWSRC",
+			args:        []string{"--overlay-src", l1, "--overlay", missing, work, "/mnt", "bash"},
+			errContains: "Can't find source path " + missing,
+		},
+		{
+			name:        "MissingWorkdir",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, missing, "/mnt", "bash"},
+			errContains: "Can't find source path " + missing,
+		},
+		{
+			name:        "WorkdirIsRWSRC",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, rw, "/mnt", "bash"},
+			errContains: "WORKDIR " + rw + " and RWSRC " + rw + " overlap",
+		},
+		{
+			name:        "WorkdirLinksToRWSRC",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, workLink, "/mnt", "bash"},
+			errContains: "and RWSRC " + rw + " overlap",
+		},
+		{
+			name:        "WorkdirInRWSRC",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, rwSub, "/mnt", "bash"},
+			errContains: "WORKDIR " + rwSub + " and RWSRC " + rw + " overlap",
+		},
+		{
+			name:        "WorkdirIsSource",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, l1, "/mnt", "bash"},
+			errContains: "WORKDIR " + l1 + " is or contains the layer " + l1,
+		},
+		{
+			name:        "WorkdirAboveSource",
+			args:        []string{"--overlay-src", l1Sub, "--overlay", rw, l1, "/mnt", "bash"},
+			errContains: "is or contains the layer",
+		},
+		{
+			name:        "AtRoot",
+			args:        []string{"--overlay-src", l1, "--tmp-overlay", "/", "bash"},
+			errContains: "--tmp-overlay at / is not supported",
+		},
+		{
+			name:        "AtDev",
+			args:        []string{"--overlay-src", l1, "--tmp-overlay", "/dev/", "bash"},
+			errContains: "--tmp-overlay at /dev is not supported",
+		},
+		{
+			name:        "AtDevPts",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, work, "/dev/pts", "bash"},
+			errContains: "--overlay at /dev/pts is not supported",
+		},
+		{
+			name:    "BelowDev",
+			args:    []string{"--overlay-src", l1, "--tmp-overlay", "/dev/shm", "bash"},
+			wantCfg: wantCfg(overlay("/dev/shm", l1)),
+		},
+		{
+			name:        "EmptyDest",
+			args:        []string{"--overlay-src", l1, "--tmp-overlay", "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			name:        "MissingOverlaySrcArg",
+			args:        []string{"--overlay-src"},
+			errContains: "--overlay-src takes 1 argument",
+		},
+		{
+			name:        "MissingOverlayArgs",
+			args:        []string{"--overlay-src", l1, "--overlay", rw, work},
+			errContains: "--overlay takes 3 arguments",
+		},
+		{
+			name:        "MissingTmpOverlayArg",
+			args:        []string{"--overlay-src", l1, "--tmp-overlay"},
+			errContains: "--tmp-overlay takes 1 argument",
+		},
+		{
+			name:        "MissingRoOverlayArg",
+			args:        []string{"--overlay-src", l1, "--overlay-src", l2, "--ro-overlay"},
+			errContains: "--ro-overlay takes 1 argument",
+		},
+		{
+			name:        "PermsBeforeOverlay",
+			args:        []string{"--overlay-src", l1, "--perms", "0700"},
+			errContains: "no overlay option takes the --overlay-src layers",
+		},
+		{
+			name:        "PermsBeforeOverlaySrc",
+			args:        []string{"--perms", "0700", "--overlay-src", l1, "--tmp-overlay", "/mnt", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			name:        "OverlayNoSrcWithMissingDirs",
+			args:        []string{"--overlay", missing, missing, "/mnt", "bash"},
+			errContains: "--overlay needs 1 or more --overlay-src",
+		},
+		{
+			name:        "OverlayRelativeDest",
+			args:        []string{"--overlay-src", l1, "--tmp-overlay", "rel/mnt", "bash"},
+			errContains: "must be an absolute path",
+		},
+		{
+			name:    "VersionAfterOverlaySrc",
+			args:    []string{"--overlay-src", l1, "--version"},
+			wantCfg: &bwrapConfig{Env: os.Environ(), UID: -1, GID: -1, PrintVersion: true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parseBwrapArgs(tc.args)
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("parseBwrapArgs() = %v, want error containing %q", err, tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseBwrapArgs() failed: %v", err)
+			}
+			if diff := cmp.Diff(cfg, tc.wantCfg, cmpopts.IgnoreUnexported(bwrapConfig{})); diff != "" {
+				t.Errorf("bwrapConfig mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestDirInOverlay checks --dir under an overlay mount.
+func TestDirInOverlay(t *testing.T) {
+	dir := t.TempDir()
+	l1 := filepath.Join(dir, "l1")
+	l2 := filepath.Join(dir, "l2")
+	rw := filepath.Join(dir, "rw")
+	work := filepath.Join(dir, "work")
+	// l1 holds the directories d, x and o/in, and the file y. l2 holds the
+	// file x, the directory y and the opaque directory o. rw holds the
+	// directory up.
+	for _, d := range []string{l1 + "/d", l1 + "/x", l1 + "/o/in", l2 + "/y", l2 + "/o", rw + "/up", work} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{l1 + "/y", l2 + "/x"} {
+		if err := os.WriteFile(f, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opaque := unix.Setxattr(filepath.Join(l2, "o"), "user.overlay.opaque", []byte("y"), 0) == nil
+	if err := os.Chmod(filepath.Join(l1, "d"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	var dSt unix.Stat_t
+	if err := unix.Stat(filepath.Join(l1, "d"), &dSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("d", filepath.Join(l1, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("d", filepath.Join(l1, "sl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(l2, "sl"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	bindSrc := filepath.Join(dir, "bindsrc")
+	if err := os.Mkdir(bindSrc, 0755); err != nil {
+		t.Fatal(err)
+	}
+	whiteout := unix.Mknod(filepath.Join(rw, "gone"), unix.S_IFCHR, 0) == nil
+	roOverlay := []string{"--overlay-src", l1, "--overlay-src", l2, "--ro-overlay", "/mnt"}
+	tmpOverlay := []string{"--overlay-src", l1, "--overlay-src", l2, "--tmp-overlay", "/mnt"}
+	rwOverlay := []string{"--overlay-src", l1, "--overlay-src", l2, "--overlay", rw, work, "/mnt"}
+
+	tests := []struct {
+		name         string
+		args         []string
+		needOpaque   bool
+		needWhiteout bool
+		// wantMounts is the number of mounts other than the overlay mount.
+		wantMounts   int
+		wantHostDirs []HostDir
+		errContains  string
+	}{
+		{
+			name: "RoOverlayDirInLayer",
+			args: append(slices.Clone(roOverlay), "--dir", "/mnt/d"),
+		},
+		{
+			name: "RoOverlayAtDest",
+			args: append(slices.Clone(roOverlay), "--dir", "/mnt"),
+		},
+		{
+			name:        "RoOverlayMissing",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/new"),
+			errContains: "Can't mkdir /mnt/new: read-only file system",
+		},
+		{
+			name:        "RoOverlayMissingParent",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/new/sub"),
+			errContains: "read-only file system",
+		},
+		{
+			// The file x in the top layer hides the directory x below it.
+			name:        "RoOverlayFileHidesDir",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/x"),
+			errContains: "Can't mkdir /mnt/x: not a directory",
+		},
+		{
+			name:        "RoOverlayInFile",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/x/sub"),
+			errContains: "not a directory",
+		},
+		{
+			// The directory y in the top layer hides the file y below it.
+			name: "RoOverlayDirHidesFile",
+			args: append(slices.Clone(roOverlay), "--dir", "/mnt/y"),
+		},
+		{
+			// The opaque directory o hides o/in in the layer below it.
+			name:        "RoOverlayOpaqueDir",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/o/in"),
+			needOpaque:  true,
+			errContains: "read-only file system",
+		},
+		{
+			name: "TmpOverlayDirInLayer",
+			args: append(slices.Clone(tmpOverlay), "--dir", "/mnt/d"),
+		},
+		{
+			name:       "TmpOverlayMissing",
+			args:       append(slices.Clone(tmpOverlay), "--dir", "/mnt/new"),
+			wantMounts: 1,
+		},
+		{
+			name: "OverlayDirInLayer",
+			args: append(slices.Clone(rwOverlay), "--dir", "/mnt/d"),
+		},
+		{
+			name: "OverlayDirInRWSRC",
+			args: append(slices.Clone(rwOverlay), "--dir", "/mnt/up"),
+		},
+		{
+			name:         "OverlayMissing",
+			args:         append(slices.Clone(rwOverlay), "--perms", "0700", "--dir", "/mnt/new/sub"),
+			wantHostDirs: []HostDir{{Dest: "/mnt/new/sub", Path: filepath.Join(rw, "new/sub"), Perms: 0700, Root: rw}},
+		},
+		{
+			// The parent that the lower layer supplies keeps its mode and
+			// owner in RWSRC.
+			name: "OverlayMissingInLowerDir",
+			args: append(slices.Clone(rwOverlay), "--dir", "/mnt/d/new"),
+			wantHostDirs: []HostDir{{
+				Dest:    "/mnt/d/new",
+				Path:    filepath.Join(rw, "d/new"),
+				Perms:   defaultDirPerms,
+				Root:    rw,
+				Parents: []HostDirParent{{Path: "d", Mode: dSt.Mode &^ unix.S_IFMT, UID: int(dSt.Uid), GID: int(dSt.Gid)}},
+			}},
+		},
+		{
+			name:         "OverlayWhiteoutInRWSRC",
+			args:         append(slices.Clone(rwOverlay), "--dir", "/mnt/gone"),
+			needWhiteout: true,
+			errContains:  "cannot look up",
+		},
+		{
+			name:        "RoOverlaySymlink",
+			args:        append(slices.Clone(roOverlay), "--dir", "/mnt/link"),
+			errContains: "cannot look up",
+		},
+		{
+			// A tmpfs mount must not hide what the symlink points to.
+			name:        "TmpOverlaySymlink",
+			args:        append(slices.Clone(tmpOverlay), "--dir", "/mnt/link"),
+			errContains: "cannot look up",
+		},
+		{
+			// The directory sl in the top layer hides the symlink sl below it.
+			name: "RoOverlayDirHidesSymlink",
+			args: append(slices.Clone(roOverlay), "--dir", "/mnt/sl"),
+		},
+		{
+			// The bind mount at /mnt/src goes on top of the overlay at /mnt,
+			// which comes later.
+			name:         "BindInOverlayDeclaredBefore",
+			args:         append([]string{"--bind", bindSrc, "/mnt/src"}, append(slices.Clone(rwOverlay), "--dir", "/mnt/src/build")...),
+			wantMounts:   1,
+			wantHostDirs: []HostDir{{Dest: "/mnt/src/build", Path: filepath.Join(bindSrc, "build"), Perms: defaultDirPerms}},
+		},
+		{
+			// A later mount in the overlay holds the directory.
+			name:       "TmpfsInOverlay",
+			args:       append(slices.Clone(roOverlay), "--tmpfs", "/mnt/new", "--dir", "/mnt/new/sub"),
+			wantMounts: 2,
+		},
+		{
+			// A child mount below DEST must not skip HostDir creation in RWSRC.
+			name:       "OverlayDirWithChildMount",
+			args:       append(slices.Clone(rwOverlay), "--tmpfs", "/mnt/a/b", "--perms", "0700", "--dir", "/mnt/a"),
+			wantMounts: 1,
+			wantHostDirs: []HostDir{{
+				Dest:  "/mnt/a",
+				Path:  filepath.Join(rw, "a"),
+				Perms: 0700,
+				Root:  rw,
+			}},
+		},
+		{
+			// A child mount below DEST must not skip EROFS in --ro-overlay.
+			name:        "RoOverlayMissingDirWithChildMount",
+			args:        append(slices.Clone(roOverlay), "--tmpfs", "/mnt/missing/b", "--dir", "/mnt/missing"),
+			errContains: unix.EROFS.Error(),
+		},
+		{
+			// A deeper bind mount stays on top of an overlay even if a later
+			// tmpfs covers the overlay's destination.
+			name:         "BindInOverlayCoveredByTmpfs",
+			args:         append([]string{"--bind", bindSrc, "/mnt/src"}, append(slices.Clone(tmpOverlay), "--tmpfs", "/mnt", "--dir", "/mnt/src/build")...),
+			wantMounts:   2,
+			wantHostDirs: []HostDir{{Dest: "/mnt/src/build", Path: filepath.Join(bindSrc, "build"), Perms: defaultDirPerms}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needOpaque && !opaque {
+				t.Skip("the host directory does not support user extended attributes")
+			}
+			if tc.needWhiteout && !whiteout {
+				t.Skip("cannot create a 0:0 character device")
+			}
+			cfg, err := parseBwrapArgs(append(tc.args, "bash"))
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("parseBwrapArgs() = %v, want error containing %q", err, tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseBwrapArgs() failed: %v", err)
+			}
+			if got := len(cfg.Mounts) - 1; got != tc.wantMounts {
+				t.Errorf("got %d mounts other than the overlay mount, want %d: %+v", got, tc.wantMounts, cfg.Mounts)
+			}
+			if diff := cmp.Diff(cfg.HostDirs, tc.wantHostDirs); diff != "" {
+				t.Errorf("HostDirs mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestHostDirBeneath checks HostDir.make with a Root.
+func TestHostDirBeneath(t *testing.T) {
+	uid, gid := os.Getuid(), os.Getgid()
+	t.Run("Parents", func(t *testing.T) {
+		root := t.TempDir()
+		// a gets the mode of a read-only lower directory; the directories
+		// below it are still created.
+		d := HostDir{
+			Path:    filepath.Join(root, "a/b/c"),
+			Perms:   0700,
+			Root:    root,
+			Parents: []HostDirParent{{Path: "a", Mode: 0555, UID: uid, GID: gid}},
+		}
+		t.Cleanup(func() { os.Chmod(filepath.Join(root, "a"), 0755) })
+		if err := d.make(-1, -1); err != nil {
+			t.Fatalf("make() failed: %v", err)
+		}
+		// Parents that are not in Parents get parentPerms.
+		for path, want := range map[string]uint32{"a": 0555, "a/b": 0700, "a/b/c": 0700} {
+			var st unix.Stat_t
+			if err := unix.Stat(filepath.Join(root, path), &st); err != nil {
+				t.Errorf("%s: %v", path, err)
+			} else if st.Mode&0o7777 != want {
+				t.Errorf("%s has mode %o, want %o", path, st.Mode&0o7777, want)
+			}
+		}
+		// The directory exists now, so make does nothing.
+		if err := d.make(-1, -1); err != nil {
+			t.Errorf("second make() failed: %v", err)
+		}
+	})
+	t.Run("Symlink", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Stat(outside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := HostDir{
+			Path:    filepath.Join(root, "a/b"),
+			Perms:   0755,
+			Root:    root,
+			Parents: []HostDirParent{{Path: "a", Mode: 06777, UID: uid, GID: gid}},
+		}
+		if err := d.make(-1, -1); err == nil {
+			t.Errorf("make() succeeded through a symlink")
+		}
+		if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+			t.Errorf("the symlink target holds %v, %v; want nothing", entries, err)
+		}
+		if info, err := os.Stat(outside); err != nil || info.Mode() != before.Mode() {
+			t.Errorf("the symlink target: %v, %v; want mode %v", info, err, before.Mode())
+		}
+	})
+	t.Run("ChownFails", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root can change the owner")
+		}
+		root := t.TempDir()
+		d := HostDir{
+			Path:    filepath.Join(root, "a/b"),
+			Perms:   0755,
+			Root:    root,
+			Parents: []HostDirParent{{Path: "a", Mode: 0755, UID: 0, GID: 0}},
+		}
+		if err := d.make(-1, -1); err == nil {
+			t.Fatalf("make() succeeded")
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Errorf("root holds %v, %v after the failure; want nothing", entries, err)
+		}
+	})
+	t.Run("SiblingDirsUnderReadOnlyLowerParent", func(t *testing.T) {
+		root := t.TempDir()
+		t.Cleanup(func() { os.Chmod(filepath.Join(root, "a"), 0755) })
+		cfg := &bwrapConfig{
+			HostDirs: []HostDir{
+				{
+					Dest:    "/mnt/a/b",
+					Path:    filepath.Join(root, "a/b"),
+					Perms:   0700,
+					Root:    root,
+					Parents: []HostDirParent{{Path: "a", Mode: 0555, UID: uid, GID: gid}},
+				},
+				{
+					Dest:    "/mnt/a/c",
+					Path:    filepath.Join(root, "a/c"),
+					Perms:   0750,
+					Root:    root,
+					Parents: []HostDirParent{{Path: "a", Mode: 0555, UID: uid, GID: gid}},
+				},
+			},
+		}
+		if err := cfg.makeHostDirs(-1, -1); err != nil {
+			t.Fatalf("makeHostDirs() failed: %v", err)
+		}
+		for p, want := range map[string]uint32{"a": 0555, "a/b": 0700, "a/c": 0750} {
+			var st unix.Stat_t
+			if err := unix.Stat(filepath.Join(root, p), &st); err != nil {
+				t.Errorf("%s: %v", p, err)
+			} else if st.Mode&0o7777 != want {
+				t.Errorf("%s has mode %o, want %o", p, st.Mode&0o7777, want)
+			}
+		}
+	})
+	t.Run("OverlayLookupRootRel", func(t *testing.T) {
+		lower := t.TempDir()
+		kind, parents, err := overlayLookup(sandbox.Mount{Type: sandbox.MountTypeOverlay, Lowers: []string{lower}}, ".")
+		if err != nil || kind != overlayDir || len(parents) != 0 {
+			t.Errorf("overlayLookup(\".\") = (%v, %v, %v), want (overlayDir, nil, nil)", kind, parents, err)
+		}
+	})
+	t.Run("PrepareSandboxValidatesBeforeMakeHostDirs", func(t *testing.T) {
+		dir := t.TempDir()
+		l1 := filepath.Join(dir, "l1")
+		rw := filepath.Join(dir, "rw")
+		work := filepath.Join(dir, "work")
+		for _, d := range []string{l1, rw, work} {
+			if err := os.Mkdir(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := parseBwrapArgs([]string{"--overlay-src", l1, "--overlay", rw, work, "/mnt", "--dir", "/mnt/new", "--tmpfs", "/.gvisor-overlay", "bash"})
+		if err != nil {
+			t.Fatalf("parseBwrapArgs() failed: %v", err)
+		}
+		cfg.runscConfig = &config.Config{RootDir: t.TempDir()}
+		if _, err := cfg.prepareSandbox(); err == nil || !strings.Contains(err.Error(), "overlay mounts use") {
+			t.Fatalf("prepareSandbox() = %v, want reserved /.gvisor-overlay error", err)
+		}
+		if entries, err := os.ReadDir(rw); err != nil || len(entries) != 0 {
+			t.Errorf("rw holds %v (err=%v) after rejected prepareSandbox, want empty", entries, err)
+		}
+	})
 }
 
 // TestHostPath checks which mount, if any, backs a sandbox path.

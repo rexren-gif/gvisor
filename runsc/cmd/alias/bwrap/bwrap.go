@@ -25,6 +25,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,6 +74,23 @@ type HostDir struct {
 	ReadOnly bool
 	// Perms is the mode of the directory, from --perms or defaultDirPerms.
 	Perms uint32
+	// Root, if set, is a host directory that holds Path. Then make does not
+	// follow symlinks below Root, and gives the directories in Parents their
+	// mode and owner.
+	Root string
+	// Parents are directories between Root and Path that get a given mode
+	// and owner when make creates them.
+	Parents []HostDirParent
+}
+
+// HostDirParent is a directory between HostDir.Root and HostDir.Path with a
+// given mode and owner.
+type HostDirParent struct {
+	// Path is relative to HostDir.Root.
+	Path string
+	Mode uint32
+	UID  int
+	GID  int
 }
 
 // bwrapConfig represents the configuration for the bwrap sandbox.
@@ -94,10 +112,13 @@ type bwrapConfig struct {
 	AsPID1      bool
 	hasArgv0    bool
 	nextPerms   *uint32
-
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
+
+	// overlaySrcs are the --overlay-src layers that the next overlay option
+	// takes, from bottom to top.
+	overlaySrcs []string
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -236,6 +257,228 @@ func (c *bwrapConfig) hostPath(path string) (bind sandbox.Mount, host string, ok
 	return sandbox.Mount{}, "", false
 }
 
+// coveringMount returns the mount declared so far that holds path, and path
+// relative to its destination. The sandbox puts mounts in place in the order
+// of the length of their destinations, so the mount that holds path is the
+// one with the longest destination at or above path, and the last one
+// declared of those.
+func (c *bwrapConfig) coveringMount(path string) (m sandbox.Mount, rel string, ok bool) {
+	path = filepath.Clean(path)
+	best := -1
+	for i, m := range c.Mounts {
+		r, err := filepath.Rel(m.Destination, path)
+		if err != nil || r == ".." || strings.HasPrefix(r, "../") {
+			continue
+		}
+		if best < 0 || len(filepath.Clean(m.Destination)) >= len(filepath.Clean(c.Mounts[best].Destination)) {
+			best, rel = i, r
+		}
+	}
+	if best < 0 {
+		return sandbox.Mount{}, "", false
+	}
+	return c.Mounts[best], rel, true
+}
+
+// hasCoveringOverlay reports whether any mount declared so far at or above
+// path is an overlay mount.
+func (c *bwrapConfig) hasCoveringOverlay(path string) bool {
+	path = filepath.Clean(path)
+	for _, m := range c.Mounts {
+		if m.Type != sandbox.MountTypeOverlay {
+			continue
+		}
+		r, err := filepath.Rel(m.Destination, path)
+		if err == nil && r != ".." && !strings.HasPrefix(r, "../") {
+			return true
+		}
+	}
+	return false
+}
+
+// overlayFile is the type of file that an overlay shows at a path.
+type overlayFile int
+
+const (
+	// overlayMissing is no file.
+	overlayMissing overlayFile = iota
+	// overlayDir is a directory.
+	overlayDir
+	// overlayNonDir is a file that is not a directory.
+	overlayNonDir
+	// overlayUnknown is a path that runsc cannot look up on the host: the
+	// path has a symlink, a host mount point, or a whiteout in the upper
+	// directory.
+	overlayUnknown
+)
+
+// overlayLookup returns the type of file that the overlay mount ovl shows at
+// the relative path rel. It walks the host directories of the layers using
+// directory file descriptors without following symlinks, from the upper
+// directory to the bottom layer. A character device 0:0 in a layer hides the
+// files at its path in the layers below, and a directory with the
+// "user.overlay.opaque" extended attribute set to "y" hides the directories
+// at its path in the layers below. The sandbox does not see host mounts in a
+// layer, and overlayLookup does not follow symlinks, so it returns
+// overlayUnknown for a path through either of them.
+//
+// For a missing file, parents holds the directories in the path that the
+// lower layers supply and the upper directory does not have, from the top
+// down: the overlay shows them with the mode and owner of the lower
+// directory.
+func overlayLookup(ovl sandbox.Mount, rel string) (kind overlayFile, parents []HostDirParent, err error) {
+	rel = filepath.Clean(rel)
+	if rel == "." {
+		return overlayDir, nil, nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+		return overlayMissing, nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+
+	// layer is a host directory pinned by fd that the overlay merges at the
+	// current path.
+	type layer struct {
+		fd    int
+		mount uint64
+		upper bool
+	}
+	var opened []int
+	defer func() {
+		for _, fd := range opened {
+			unix.Close(fd)
+		}
+	}()
+	var layers []layer
+	add := func(root string, upper bool) error {
+		fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		opened = append(opened, fd)
+		mount, err := hostMountOfFD(fd)
+		if err != nil {
+			return err
+		}
+		layers = append(layers, layer{fd: fd, mount: mount, upper: upper})
+		return nil
+	}
+	if ovl.Upper != "" {
+		if err := add(ovl.Upper, true); err != nil {
+			return overlayMissing, nil, err
+		}
+	}
+	for i := len(ovl.Lowers) - 1; i >= 0; i-- {
+		if err := add(ovl.Lowers[i], false); err != nil {
+			return overlayMissing, nil, err
+		}
+	}
+	cur := ""
+	for _, name := range strings.Split(rel, "/") {
+		cur = filepath.Join(cur, name)
+		var dirs []layer
+		var top unix.Statx_t
+		for _, l := range layers {
+			var stx unix.Statx_t
+			if err := unix.Statx(l.fd, name, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS|unix.STATX_MNT_ID, &stx); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				return overlayMissing, nil, err
+			}
+			// Detect host mount crossings for any file type before
+			// interpreting the entry.
+			if mountOfStatx(&stx) != l.mount {
+				return overlayUnknown, nil, nil
+			}
+			switch {
+			case stx.Mode&unix.S_IFMT == unix.S_IFLNK:
+				if len(dirs) == 0 {
+					return overlayUnknown, nil, nil
+				}
+			case stx.Mode&unix.S_IFMT == unix.S_IFCHR && stx.Rdev_major == 0 && stx.Rdev_minor == 0:
+				if l.upper {
+					return overlayUnknown, nil, nil
+				}
+			case stx.Mode&unix.S_IFMT != unix.S_IFDIR:
+				if len(dirs) == 0 {
+					return overlayNonDir, nil, nil
+				}
+			default:
+				childFD, err := unix.Openat(l.fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				pathOnly := false
+				if errors.Is(err, unix.EACCES) {
+					pathOnly = true
+					childFD, err = unix.Openat(l.fd, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				}
+				if err != nil {
+					if errors.Is(err, unix.ENOENT) {
+						continue
+					}
+					if errors.Is(err, unix.ELOOP) {
+						return overlayUnknown, nil, nil
+					}
+					return overlayMissing, nil, err
+				}
+				opened = append(opened, childFD)
+				var childStx unix.Statx_t
+				if err := unix.Statx(childFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_MNT_ID, &childStx); err != nil {
+					return overlayMissing, nil, err
+				}
+				if mountOfStatx(&childStx) != l.mount {
+					return overlayUnknown, nil, nil
+				}
+				if len(dirs) == 0 {
+					top = childStx
+				}
+				dirs = append(dirs, layer{fd: childFD, mount: l.mount, upper: l.upper})
+				buf := make([]byte, 1)
+				var n int
+				if pathOnly {
+					n, err = unix.Getxattr(fmt.Sprintf("/proc/self/fd/%d", childFD), "user.overlay.opaque", buf)
+				} else {
+					n, err = unix.Fgetxattr(childFD, "user.overlay.opaque", buf)
+				}
+				if err != nil || n != 1 || buf[0] != 'y' {
+					continue
+				}
+			}
+			// The file hides the layers below it.
+			break
+		}
+		if len(dirs) == 0 {
+			return overlayMissing, parents, nil
+		}
+		if ovl.Upper != "" && !dirs[0].upper {
+			parents = append(parents, HostDirParent{
+				Path: cur,
+				Mode: uint32(top.Mode) &^ unix.S_IFMT,
+				UID:  int(top.Uid),
+				GID:  int(top.Gid),
+			})
+		}
+		layers = dirs
+	}
+	return overlayDir, nil, nil
+}
+
+// mountOfStatx returns a number that identifies the host mount from stx: the
+// mount ID, or the device number on hosts that do not report mount IDs.
+func mountOfStatx(stx *unix.Statx_t) uint64 {
+	if stx.Mask&unix.STATX_MNT_ID != 0 {
+		return stx.Mnt_id
+	}
+	return unix.Mkdev(stx.Dev_major, stx.Dev_minor)
+}
+
+// hostMountOfFD returns the host mount identifier of the file pinned by fd.
+func hostMountOfFD(fd int) (uint64, error) {
+	var stx unix.Statx_t
+	if err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &stx); err != nil {
+		return 0, err
+	}
+	return mountOfStatx(&stx), nil
+}
+
 // hasMountAtOrBelow reports whether the sandbox already has a directory at
 // path because of the mounts declared so far: path is the root, a mount
 // point, or a parent of one.
@@ -332,8 +575,17 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 		opts = append(opts, sandbox.WithHostname(c.Hostname))
 	}
 
+	hasOverlay := slices.ContainsFunc(c.Mounts, func(m sandbox.Mount) bool { return m.Type == sandbox.MountTypeOverlay })
 	var mounts []sandbox.Mount
 	if rootMount, ok := c.getRootMount(); ok {
+		// The sandbox prepares the overlay layers in the root filesystem
+		// that the gofer serves, which must be the default tmpfs.
+		if hasOverlay {
+			if rootMount.Type == sandbox.MountTypeBind {
+				return nil, fmt.Errorf("bwrap: runsc does not support overlay options together with a bind mount at /")
+			}
+			return nil, fmt.Errorf("bwrap: runsc does not support overlay options together with a mount at /")
+		}
 		opts = append(opts, sandbox.WithRootfs(rootMount.Source, rootMount.ReadOnly))
 	} else {
 		mounts = append(mounts, sandbox.Mount{Destination: "/", Type: sandbox.MountTypeTmpfs})
@@ -376,6 +628,14 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	}
 	opts = append(opts, sandbox.WithCapabilities(caps))
 
+	// Validate overlay options and spec constraints before creating host
+	// directories so rejected invocations leave the host untouched.
+	if hasOverlay {
+		if _, err := sandbox.DebugSpec(opts...); err != nil {
+			return nil, fmt.Errorf("bwrap: %w", err)
+		}
+	}
+
 	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
 		return nil, err
 	}
@@ -387,11 +647,22 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 // is, a missing one is created along with its parents, and a missing one
 // under a read-only bind fails with EROFS. The directories outlive the
 // sandbox, as they do with bubblewrap.
-func (c *bwrapConfig) makeHostDirs(uid, gid int) error {
+func (c *bwrapConfig) makeHostDirs(uid, gid int) (retErr error) {
+	var batch beneathBatch
+	defer func() { batch.close(retErr != nil) }()
 	for _, d := range c.HostDirs {
+		if d.Root != "" {
+			if err := batch.add(d, uid, gid); err != nil {
+				return fmt.Errorf("bwrap: Can't mkdir %s: %v", d.Dest, err)
+			}
+			continue
+		}
 		if err := d.make(uid, gid); err != nil {
 			return fmt.Errorf("bwrap: Can't mkdir %s: %v", d.Dest, err)
 		}
+	}
+	if dest, err := batch.applyModes(); err != nil {
+		return fmt.Errorf("bwrap: Can't mkdir %s: %v", dest, err)
 	}
 	return nil
 }
@@ -399,6 +670,9 @@ func (c *bwrapConfig) makeHostDirs(uid, gid int) error {
 // make creates d on the host unless it already exists. Every directory it
 // creates is handed to uid:gid.
 func (d HostDir) make(uid, gid int) error {
+	if d.Root != "" {
+		return d.makeBeneath(uid, gid)
+	}
 	if info, err := os.Stat(d.Path); err == nil {
 		if !info.IsDir() {
 			return unix.ENOTDIR
@@ -423,6 +697,148 @@ func (d HostDir) make(uid, gid int) error {
 		}
 	}
 	return mkdir(d.Path, d.Perms, uid, gid)
+}
+
+// createdHostDir records a directory created by beneathBatch so its target
+// mode can be applied once all directories are created, or rolled back on
+// failure.
+type createdHostDir struct {
+	dest     string
+	parentFD int
+	name     string
+	fd       int
+	mode     uint32
+}
+
+// beneathBatch creates directories under their respective Roots with mode 0700
+// first and applies final modes bottom-up in applyModes, so sibling --dir
+// entries can share a newly copied-up read-only parent directory.
+type beneathBatch struct {
+	created []createdHostDir
+	fds     []int
+}
+
+func (b *beneathBatch) add(d HostDir, uid, gid int) error {
+	rel, err := filepath.Rel(d.Root, d.Path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return fmt.Errorf("%s is not below %s", d.Path, d.Root)
+	}
+	parents := make(map[string]HostDirParent, len(d.Parents))
+	for _, p := range d.Parents {
+		parents[p.Path] = p
+	}
+	dirFD, err := unix.Open(d.Root, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	b.fds = append(b.fds, dirFD)
+	rootMount, err := hostMountOfFD(dirFD)
+	if err != nil {
+		return err
+	}
+	names := strings.Split(rel, "/")
+	cur := ""
+	for i, name := range names {
+		cur = filepath.Join(cur, name)
+		fd, err := unix.Openat(dirFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err == nil {
+			b.fds = append(b.fds, fd)
+			mount, err := hostMountOfFD(fd)
+			if err != nil {
+				return err
+			}
+			if mount != rootMount {
+				return unix.EXDEV
+			}
+			dirFD = fd
+			continue
+		}
+		if !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		mode, dirUID, dirGID := d.parentPerms(), uid, gid
+		p, copied := parents[cur]
+		switch {
+		case copied:
+			mode, dirUID, dirGID = p.Mode, p.UID, p.GID
+		case i == len(names)-1:
+			mode = d.Perms
+		}
+		if err := unix.Mkdirat(dirFD, name, 0700); err != nil {
+			return err
+		}
+		fd, err = unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			unix.Unlinkat(dirFD, name, unix.AT_REMOVEDIR)
+			return err
+		}
+		b.fds = append(b.fds, fd)
+		mount, err := hostMountOfFD(fd)
+		if err != nil {
+			unix.Unlinkat(dirFD, name, unix.AT_REMOVEDIR)
+			return err
+		}
+		if mount != rootMount {
+			return unix.EXDEV
+		}
+		b.created = append(b.created, createdHostDir{dest: d.Dest, parentFD: dirFD, name: name, fd: fd, mode: mode})
+		if err := unix.Fchown(fd, dirUID, dirGID); err != nil {
+			return fmt.Errorf("changing the owner of %s to %d:%d: %w", filepath.Join(d.Root, cur), dirUID, dirGID, err)
+		}
+		if !copied {
+			var st unix.Stat_t
+			if err := unix.Fstat(fd, &st); err != nil {
+				return err
+			}
+			b.created[len(b.created)-1].mode |= st.Mode & unix.S_ISGID
+		}
+		dirFD = fd
+	}
+	return nil
+}
+
+func (b *beneathBatch) applyModes() (string, error) {
+	for i := len(b.created) - 1; i >= 0; i-- {
+		if err := unix.Fchmod(b.created[i].fd, b.created[i].mode); err != nil {
+			return b.created[i].dest, err
+		}
+	}
+	return "", nil
+}
+
+func (b *beneathBatch) close(rollback bool) {
+	if rollback {
+		// Restore writable modes top-down before unlinking bottom-up so
+		// rollback succeeds even after a restrictive mode was applied.
+		for i := range b.created {
+			unix.Fchmod(b.created[i].fd, 0700)
+		}
+		for i := len(b.created) - 1; i >= 0; i-- {
+			unix.Unlinkat(b.created[i].parentFD, b.created[i].name, unix.AT_REMOVEDIR)
+		}
+	}
+	for _, fd := range b.fds {
+		unix.Close(fd)
+	}
+	b.created = nil
+	b.fds = nil
+}
+
+// makeBeneath creates d below d.Root, one directory at a time, and does not
+// follow symlinks. A directory in d.Parents gets its mode and owner. Other
+// new directories go to uid:gid, with d.Perms for d.Path and parentPerms for
+// its parents, and keep a set-group-ID bit inherited from the parent. The
+// modes are set last, so that a mode without write permission does not stop
+// the creation of the directories below. On failure, makeBeneath deletes the
+// directories that it created.
+func (d HostDir) makeBeneath(uid, gid int) (retErr error) {
+	var batch beneathBatch
+	defer func() { batch.close(retErr != nil) }()
+	if err := batch.add(d, uid, gid); err != nil {
+		return err
+	}
+	_, err := batch.applyModes()
+	return err
 }
 
 // parentPerms returns the mode bubblewrap gives the parents it creates for d:

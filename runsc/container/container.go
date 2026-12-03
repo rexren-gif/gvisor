@@ -1359,6 +1359,21 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	}
 	c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
 
+	// The upper layer of an overlay mount takes the changes made in that
+	// overlay, so no other overlay goes on top of it.
+	var overlayUppers map[string]bool
+	for _, m := range c.Spec.Mounts {
+		if m.Type != "overlay" {
+			continue
+		}
+		if layers, _, err := specutils.OverlayLayersOf(m); err == nil && layers != nil && layers.Upper != "" {
+			if overlayUppers == nil {
+				overlayUppers = make(map[string]bool)
+			}
+			overlayUppers[layers.Upper] = true
+		}
+	}
+
 	// Handle sub mounts.
 	for i := range c.Spec.Mounts {
 		if !specutils.HasMountConfig(c.Spec.Mounts[i]) {
@@ -1372,7 +1387,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 
 		overlayMedium := ovlConf.SubMountOverlayMedium()
 		overlaySize := ovlConf.SubMountOverlaySize()
-		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) {
+		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) || overlayUppers[path.Clean(c.Spec.Mounts[i].Destination)] {
 			overlayMedium = config.NoOverlay
 		}
 		hint := mountHints.FindMount(c.Spec.Mounts[i].Source)

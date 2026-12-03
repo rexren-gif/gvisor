@@ -3389,3 +3389,166 @@ func TestCheckpointRestoreCrossEngineChained(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckpointRestoreLayeredOverlay checks that an overlay mount whose
+// layers are other mounts keeps its contents and layer precedence across
+// checkpoint/restore.
+func TestCheckpointRestoreLayeredOverlay(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+	rootfs := filepath.Join(dir, "rootfs")
+	lower0 := filepath.Join(dir, "lower0")
+	lower1 := filepath.Join(dir, "lower1")
+	imageDir := filepath.Join(dir, "image")
+	for _, d := range []string{rootfs, lower0, lower1, filepath.Join(lower0, "d"), imageDir} {
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, content := range map[string]string{
+		filepath.Join(lower0, "a"):   "a",
+		filepath.Join(lower0, "b"):   "b0",
+		filepath.Join(lower0, "d/x"): "x0",
+		filepath.Join(lower1, "b"):   "b1",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		upper    bool
+		readOnly bool
+	}{
+		{name: "readonly", readOnly: true},
+		{name: "memory"},
+		{name: "host", upper: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upper string
+			if tc.upper {
+				upper = makeOverlayUpperDir(t, dir)
+			}
+			spec, conf := sleepSpecConf(t)
+			spec.Root = &specs.Root{Path: rootfs}
+			// The tmpfs at "/" hides the paths of the layers.
+			spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+			appendHostProgramMounts(spec)
+			spec.Mounts = append(spec.Mounts,
+				specs.Mount{Destination: "/.layers/0", Source: lower0, Type: "bind", Options: []string{"ro"}},
+				specs.Mount{Destination: "/.layers/1", Source: lower1, Type: "bind", Options: []string{"ro"}},
+			)
+			opts := []string{
+				specutils.OverlayLowerOption + "=/.layers/0",
+				specutils.OverlayLowerOption + "=/.layers/1",
+			}
+			if tc.readOnly {
+				opts = append(opts, "ro")
+			}
+			if tc.upper {
+				spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/.layers/upper", Source: upper, Type: "bind"})
+				opts = append(opts, specutils.OverlayUpperOption+"=/.layers/upper")
+			}
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/mnt", Source: "overlay", Type: "overlay", Options: opts})
+
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+			}
+			cont, err := New(conf, args)
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer cont.Destroy()
+			if err := cont.Start(conf); err != nil {
+				t.Fatalf("error starting container: %v", err)
+			}
+			if err := waitForProcessCount(cont, 1); err != nil {
+				t.Fatal(err)
+			}
+			if ws, err := execute(conf, cont, "/bin/sh", "-c", "test \"$(cat /mnt/b)\" = b1"); err != nil || ws != 0 {
+				t.Fatalf("top lower precedence before checkpoint: %v, ws: %v", err, ws)
+			}
+			if tc.readOnly {
+				if ws, err := execute(conf, cont, "/bin/sh", "-c", "! touch /mnt/ro-fail 2>/dev/null"); err != nil || ws != 0 {
+					t.Fatalf("readonly overlay unexpectedly writable before checkpoint: %v, ws: %v", err, ws)
+				}
+			} else {
+				if ws, err := execute(conf, cont, "/bin/sh", "-c", "echo n > /mnt/"+tc.name+" && rm -rf /mnt/d && mkdir /mnt/d"); err != nil || ws != 0 {
+					t.Fatalf("writing to the overlay: %v, ws: %v", err, ws)
+				}
+			}
+
+			image := filepath.Join(imageDir, tc.name)
+			if err := os.Mkdir(image, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := cont.Checkpoint(conf, image, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+				t.Fatalf("error checkpointing container to file: %v", err)
+			}
+			cont.Destroy()
+			cont = nil
+
+			cont2, err := New(conf, args)
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer cont2.Destroy()
+			if err := cont2.Restore(conf, image, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				t.Fatalf("error restoring container: %v", err)
+			}
+			if ws, err := execute(conf, cont2, "/bin/sh", "-c", "test \"$(cat /mnt/b)\" = b1"); err != nil || ws != 0 {
+				t.Fatalf("top lower precedence after restore: %v, ws: %v", err, ws)
+			}
+			if tc.readOnly {
+				if ws, err := execute(conf, cont2, "/bin/sh", "-c", "test -f /mnt/a -a -f /mnt/d/x && ! touch /mnt/ro-fail 2>/dev/null"); err != nil || ws != 0 {
+					t.Fatalf("readonly overlay after restore: %v, ws: %v", err, ws)
+				}
+				return
+			}
+			if ws, err := execute(conf, cont2, "/bin/sh", "-c", "test -f /mnt/a -a -f /mnt/"+tc.name+" && test ! -e /mnt/d/x"); err != nil || ws != 0 {
+				t.Fatalf("overlay contents after restore: %v, ws: %v", err, ws)
+			}
+			// The overlay still takes changes after restore.
+			after := "after-" + tc.name
+			if ws, err := execute(conf, cont2, "/bin/sh", "-c", "echo m > /mnt/"+after+" && rm /mnt/a && test ! -e /mnt/a"); err != nil || ws != 0 {
+				t.Fatalf("changing the overlay after restore: %v, ws: %v", err, ws)
+			}
+			if tc.upper {
+				for _, name := range []string{tc.name, after} {
+					if info, err := os.Stat(filepath.Join(upper, name)); err != nil || !info.Mode().IsRegular() {
+						t.Errorf("upper/%s: %v, %v; want a regular file", name, info, err)
+					}
+				}
+				var st unix.Stat_t
+				if err := unix.Lstat(filepath.Join(upper, "a"), &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != 0 {
+					t.Errorf("upper/a: mode %o, device %d, %v; want a 0:0 character device", st.Mode, st.Rdev, err)
+				}
+			}
+			for _, name := range []string{tc.name, after} {
+				if _, err := os.Stat(filepath.Join(lower0, name)); !os.IsNotExist(err) {
+					t.Errorf("the lower layer changed: os.Stat(%q) = %v", name, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(lower0, "a")); err != nil {
+				t.Errorf("the lower layer changed: os.Stat(\"a\") = %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(lower0, "d/x")); err != nil {
+				t.Errorf("the lower layer changed: os.Stat(\"d/x\") = %v", err)
+			}
+		})
+	}
+}

@@ -7361,3 +7361,463 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		}
 	}
 }
+
+// TestInitGoferConfsOverlayUpper checks that --overlay2 does not put an
+// overlay on top of the upper layer of an overlay mount, including when the
+// upper layer mount's destination is unclean.
+func TestInitGoferConfsOverlayUpper(t *testing.T) {
+	spec := &specs.Spec{
+		Root: &specs.Root{Path: "/rootfs"},
+		Mounts: []specs.Mount{
+			{Type: "tmpfs", Source: "tmpfs", Destination: "/"},
+			{Type: "bind", Source: "/host/lower", Destination: "/.gvisor-overlay/0/0", Options: []string{"ro"}},
+			{Type: "bind", Source: "/host/upper", Destination: "/.gvisor-overlay/0/upper/"},
+			{Type: "overlay", Source: "overlay", Destination: "/mnt", Options: []string{
+				specutils.OverlayLowerOption + "=/.gvisor-overlay/0/0",
+				specutils.OverlayUpperOption + "=/.gvisor-overlay/0/upper",
+			}},
+			{Type: "bind", Source: "/host/other", Destination: "/other"},
+		},
+	}
+	var ovlConf config.Overlay2
+	if err := ovlConf.Set("all:memory"); err != nil {
+		t.Fatalf("Overlay2.Set: %v", err)
+	}
+	c := &Container{Spec: spec}
+	if err := c.initGoferConfs(ovlConf, &sentryapi.PodMountHints{}, nil); err != nil {
+		t.Fatalf("initGoferConfs: %v", err)
+	}
+	// The root filesystem, the lower layer, the upper layer and /other.
+	want := []bool{true, false, false, true}
+	if len(c.GoferMountConfs) != len(want) {
+		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
+	}
+	for i, w := range want {
+		if got := c.GoferMountConfs[i].ShouldUseOverlayfs(); got != w {
+			t.Errorf("GoferMountConfs[%d].ShouldUseOverlayfs() = %t, want %t", i, got, w)
+		}
+	}
+}
+
+// makeOverlayUpperDir creates a directory that supports "user." extended
+// attributes for a host-backed layered overlay upper layer, falling back to
+// /var/tmp if baseDir (e.g. tmpfs before Linux 6.6) does not support them.
+func makeOverlayUpperDir(t *testing.T, baseDir string) string {
+	t.Helper()
+	upper := filepath.Join(baseDir, "upper")
+	if err := os.Mkdir(upper, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(upper, "user.test", []byte("y"), 0); err == nil {
+		unix.Removexattr(upper, "user.test")
+		return upper
+	}
+	hostDir, err := os.MkdirTemp("/var/tmp", "overlay-upper")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(hostDir) })
+	if err := os.Chmod(hostDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q): %v", hostDir, err)
+	}
+	upper = filepath.Join(hostDir, "upper")
+	if err := os.Mkdir(upper, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Setxattr(upper, "user.test", []byte("y"), 0); err != nil {
+		t.Skipf("host filesystem does not support user.* extended attributes: %v", err)
+	}
+	unix.Removexattr(upper, "user.test")
+	return upper
+}
+
+func appendHostProgramMounts(spec *specs.Spec) {
+	for _, d := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64"} {
+		if _, err := os.Stat(d); err == nil {
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: d, Source: d, Type: "bind", Options: []string{"ro"}})
+		}
+	}
+}
+
+func TestLayeredOverlay(t *testing.T) {
+	setupLayers := func(t *testing.T) (dir, rootfs, l1, l2 string) {
+		t.Helper()
+		var err error
+		dir, err = os.MkdirTemp(testutil.TmpDir(), "layered-overlay")
+		if err != nil {
+			t.Fatalf("os.MkdirTemp(): %v", err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatalf("os.Chmod(%q): %v", dir, err)
+		}
+		rootfs = filepath.Join(dir, "rootfs")
+		l1 = filepath.Join(dir, "l1")
+		l2 = filepath.Join(dir, "l2")
+		for _, d := range []string{rootfs, l1, l2, filepath.Join(l1, "d")} {
+			if err := os.Mkdir(d, 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for p, content := range map[string]string{
+			filepath.Join(l1, "a"):   "a1\n",
+			filepath.Join(l1, "b"):   "b1\n",
+			filepath.Join(l1, "d/x"): "x1\n",
+			filepath.Join(l2, "b"):   "b2\n",
+			filepath.Join(l2, "c"):   "c2\n",
+			filepath.Join(l2, "run"): "#!/bin/sh\necho ran\n",
+		} {
+			mode := os.FileMode(0644)
+			if strings.HasSuffix(p, "/run") {
+				mode = 0755
+			}
+			if err := os.WriteFile(p, []byte(content), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, rootfs, l1, l2
+	}
+
+	startContainer := func(t *testing.T, spec *specs.Spec, conf *config.Config) *Container {
+		t.Helper()
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("SetupContainer(): %v", err)
+		}
+		t.Cleanup(cleanup)
+		cont, err := New(conf, Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+		})
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		t.Cleanup(func() { _ = cont.Destroy() })
+		if err := cont.Start(conf); err != nil {
+			t.Fatalf("Start(): %v", err)
+		}
+		if err := waitForProcessCount(cont, 1); err != nil {
+			t.Fatal(err)
+		}
+		return cont
+	}
+
+	execAsUser := func(t *testing.T, conf *config.Config, cont *Container, uid, gid uint32, name string, arg ...string) []byte {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		args := &controlapi.ExecArgs{
+			Filename: name,
+			Argv:     append([]string{name}, arg...),
+			KUID:     auth.KUID(uid),
+			KGID:     auth.KGID(gid),
+			FilePayload: controlapi.NewFilePayload(map[int]*os.File{
+				0: os.Stdin, 1: w, 2: w,
+			}, nil),
+		}
+		ws, err := cont.executeSync(conf, args)
+		w.Close()
+		out, readErr := io.ReadAll(r)
+		if readErr != nil {
+			t.Fatalf("reading output: %v", readErr)
+		}
+		if err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
+			t.Fatalf("exec %q as %d:%d failed: err=%v, ws=%v, out=%q", name, uid, gid, err, ws, out)
+		}
+		return out
+	}
+
+	t.Run("ReadOnlyMultiLower", func(t *testing.T) {
+		_, rootfs, l1, l2 := setupLayers(t)
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/1", Source: l2, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					"ro",
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayLowerOption + "=/.layers/1",
+				},
+			},
+		)
+		cont := startContainer(t, spec, conf)
+		out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c",
+			"cat /mnt/a /mnt/b /mnt/c /mnt/d/x && ! touch /mnt/new 2>/dev/null && ! rm /mnt/a 2>/dev/null")
+		if err != nil {
+			t.Fatalf("execute failed: %v, out=%q", err, out)
+		}
+		if got, want := string(out), "a1\nb2\nc2\nx1\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("MemoryUpperNonRootUser", func(t *testing.T) {
+		_, rootfs, l1, l2 := setupLayers(t)
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Process.User = specs.User{UID: 1000, GID: 1000}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/1", Source: l2, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayLowerOption + "=/.layers/1",
+				},
+			},
+		)
+		cont := startContainer(t, spec, conf)
+		out := execAsUser(t, conf, cont, 1000, 1000, "/bin/sh", "-c",
+			"id -u && stat -c '%u:%g %a' /mnt && echo mem > /mnt/new && rm /mnt/a && cat /mnt/b /mnt/new")
+		if got, want := string(out), "1000\n1000:1000 755\nb2\nmem\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+		if _, err := os.Stat(filepath.Join(l1, "new")); !os.IsNotExist(err) {
+			t.Errorf("lower layer l1 mutated: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(l1, "a")); err != nil {
+			t.Errorf("lower layer l1/a missing: %v", err)
+		}
+	})
+
+	t.Run("HostUpperWithOverlay2AndOpaque", func(t *testing.T) {
+		dir, rootfs, l1, l2 := setupLayers(t)
+		upper := makeOverlayUpperDir(t, dir)
+		spec, conf := sleepSpecConf(t)
+		if err := conf.Overlay2.Set("all:memory"); err != nil {
+			t.Fatalf("Overlay2.Set: %v", err)
+		}
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/1", Source: l2, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/upper", Source: upper, Type: "bind"},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayLowerOption + "=/.layers/1",
+					specutils.OverlayUpperOption + "=/.layers/upper",
+				},
+			},
+		)
+		cont := startContainer(t, spec, conf)
+		out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c",
+			"cat /mnt/b && echo u > /mnt/new && rm /mnt/a && rm -rf /mnt/d && mkdir /mnt/d && ls -A /mnt/d")
+		if err != nil {
+			t.Fatalf("execute failed: %v, out=%q", err, out)
+		}
+		if got, want := string(out), "b2\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+		// Verify no leftover probe directories in upper.
+		entries, err := os.ReadDir(upper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".gvisor.overlay.probe.") {
+				t.Errorf("leftover probe directory %q in upper", e.Name())
+			}
+		}
+		if got, err := os.ReadFile(filepath.Join(upper, "new")); err != nil || string(got) != "u\n" {
+			t.Errorf("upper/new = %q, %v; want %q", got, err, "u\n")
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(filepath.Join(upper, "a"), &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != 0 {
+			t.Errorf("upper/a: mode %o, rdev %d, err %v; want 0:0 char device", st.Mode, st.Rdev, err)
+		}
+		buf := make([]byte, 8)
+		if n, err := unix.Lgetxattr(filepath.Join(upper, "d"), "user.overlay.opaque", buf); err != nil || string(buf[:n]) != "y" {
+			t.Errorf("upper/d user.overlay.opaque = %q, %v; want %q", buf[:n], err, "y")
+		}
+	})
+
+	t.Run("HostUpperRootlessUnmappedProcessUser", func(t *testing.T) {
+		dir, rootfs, l1, _ := setupLayers(t)
+		upper := makeOverlayUpperDir(t, dir)
+		if err := os.Chmod(upper, 0777); err != nil {
+			t.Fatal(err)
+		}
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Process.User = specs.User{UID: 1000, GID: 1000}
+		if spec.Linux == nil {
+			spec.Linux = &specs.Linux{}
+		}
+		spec.Linux.Namespaces = append(spec.Linux.Namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
+		spec.Linux.UIDMappings = []specs.LinuxIDMapping{{ContainerID: 0, HostID: uint32(os.Geteuid()), Size: 1}}
+		spec.Linux.GIDMappings = []specs.LinuxIDMapping{{ContainerID: 0, HostID: uint32(os.Getegid()), Size: 1}}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/upper", Source: upper, Type: "bind"},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayUpperOption + "=/.layers/upper",
+				},
+			},
+		)
+		cont := startContainer(t, spec, conf)
+		// New files are chowned to the caller's UID (0 is mapped), while
+		// whiteouts use the overlay's mounter creds (fallback 0:0 even when
+		// triggered by unmapped UID/GID 1000).
+		execAsUser(t, conf, cont, 0, 0, "/bin/sh", "-c", "echo ok > /mnt/out")
+		execAsUser(t, conf, cont, 1000, 1000, "/bin/sh", "-c", "rm /mnt/a && test ! -e /mnt/a")
+		if got, err := os.ReadFile(filepath.Join(upper, "out")); err != nil || string(got) != "ok\n" {
+			t.Errorf("upper/out = %q, %v; want %q", got, err, "ok\n")
+		}
+	})
+
+	t.Run("LockedHidingRootTmpfsAndNoExec", func(t *testing.T) {
+		if _, err := os.Stat("/usr/bin/python3"); err != nil {
+			t.Skipf("python3 not installed: %v", err)
+		}
+		_, rootfs, l1, l2 := setupLayers(t)
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/1", Source: l2, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					"ro",
+					"noexec",
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayLowerOption + "=/.layers/1",
+				},
+			},
+		)
+		cont := startContainer(t, spec, conf)
+		out, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/python3", "-c",
+			"import ctypes, errno, os\n"+
+				"libc = ctypes.CDLL(None, use_errno=True)\n"+
+				"print(libc.umount2(b'/', 2), errno.errorcode.get(ctypes.get_errno()))\n"+
+				"print(os.path.exists('/.layers'))\n"+
+				"try:\n"+
+				"    os.execv('/mnt/run', ['/mnt/run'])\n"+
+				"except OSError as e:\n"+
+				"    print(errno.errorcode.get(e.errno))\n")
+		if err != nil {
+			t.Fatalf("execute failed: %v, out=%q", err, out)
+		}
+		if got, want := string(out), "-1 EINVAL\nFalse\nEACCES\n"; got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("NonDirLayerRejected", func(t *testing.T) {
+		dir, rootfs, _, _ := setupLayers(t)
+		nonDir := filepath.Join(dir, "file")
+		if err := os.WriteFile(nonDir, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: nonDir, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options:     []string{specutils.OverlayLowerOption + "=/.layers/0"},
+			},
+		)
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("SetupContainer(): %v", err)
+		}
+		defer cleanup()
+		cont, err := New(conf, Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+		})
+		if err == nil {
+			defer cont.Destroy()
+			err = cont.Start(conf)
+		}
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Start() = %v, want error containing %q", err, "not a directory")
+		}
+	})
+
+	t.Run("HostUpperWithoutUserXattrs", func(t *testing.T) {
+		dir, rootfs, l1, _ := setupLayers(t)
+		upper := filepath.Join(dir, "ramfs-upper")
+		if err := os.Mkdir(upper, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount("none", upper, "ramfs", 0, ""); err != nil {
+			t.Skipf("mounting ramfs: %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(upper, unix.MNT_DETACH) })
+
+		spec, conf := sleepSpecConf(t)
+		spec.Root = &specs.Root{Path: rootfs}
+		spec.Mounts = []specs.Mount{{Destination: "/", Type: "tmpfs"}}
+		appendHostProgramMounts(spec)
+		spec.Mounts = append(spec.Mounts,
+			specs.Mount{Destination: "/.layers/0", Source: l1, Type: "bind", Options: []string{"ro"}},
+			specs.Mount{Destination: "/.layers/upper", Source: upper, Type: "bind"},
+			specs.Mount{
+				Destination: "/mnt",
+				Source:      "overlay",
+				Type:        "overlay",
+				Options: []string{
+					specutils.OverlayLowerOption + "=/.layers/0",
+					specutils.OverlayUpperOption + "=/.layers/upper",
+				},
+			},
+		)
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("SetupContainer(): %v", err)
+		}
+		defer cleanup()
+		cont, err := New(conf, Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+		})
+		if err == nil {
+			defer cont.Destroy()
+			err = cont.Start(conf)
+		}
+		if err == nil || !strings.Contains(err.Error(), "extended attribute") {
+			t.Fatalf("Start() = %v, want error containing %q", err, "extended attribute")
+		}
+	})
+}

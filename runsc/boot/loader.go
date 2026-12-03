@@ -1485,7 +1485,8 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 	}
 	mountIdx := 1 // First mount config is the root.
 	if spec != nil {
-		for _, m := range spec.Mounts {
+		overlayLowers := overlayLowerMountIndices(spec.Mounts)
+		for i, m := range spec.Mounts {
 			isErofs := specutils.IsErofsMount(m)
 			if !isErofs {
 				specutils.MaybeConvertToBindMount(&m)
@@ -1511,7 +1512,7 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 			if hint != nil && hint.SuppressDirectFS {
 				continue
 			}
-			if mc.ShouldUseOverlayfs() && (hint == nil || !hint.ShouldShareMount()) {
+			if (mc.ShouldUseOverlayfs() && (hint == nil || !hint.ShouldShareMount())) || (overlayLowers[i] && hint == nil) {
 				need = max(need, filter.HostFSReadOnly)
 			} else if mc.NonDir {
 				need = max(need, filter.HostFSReadWriteExistingFiles)

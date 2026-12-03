@@ -98,6 +98,12 @@ type bwrapConfig struct {
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
+
+	// DisableUserns makes the Sentry refuse to create user namespaces in the
+	// sandbox.
+	DisableUserns bool
+	// AssertUsernsDisabled requires DisableUserns.
+	AssertUsernsDisabled bool
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -300,6 +306,12 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	if c.GID != -1 && !c.UnshareUser {
 		return nil, fmt.Errorf("bwrap: Specifying --gid requires --unshare-user")
 	}
+	if c.DisableUserns && !c.UnshareUser {
+		return nil, fmt.Errorf("bwrap: --disable-userns is only valid with --unshare-user")
+	}
+	if c.AssertUsernsDisabled && !c.DisableUserns {
+		return nil, fmt.Errorf("bwrap: --assert-userns-disabled requires --disable-userns")
+	}
 
 	cwd, err := c.mapCWD()
 	if err != nil {
@@ -360,6 +372,9 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 		dirUID, dirGID = int(sudoUID), int(sudoGID)
 	}
 	opts = append(opts, sandbox.WithNamespaces(namespaces...))
+	if c.DisableUserns {
+		opts = append(opts, sandbox.WithoutUserNamespaceCreation())
+	}
 
 	caps := specutils.AllCapabilities()
 	for _, capOp := range c.CapOps {

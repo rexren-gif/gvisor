@@ -1394,3 +1394,175 @@ func TestVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestDisableUserns(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// tryUserns prints the result of an attempt to create a user namespace,
+	// then shows that the rest of the sandbox still works.
+	const tryUserns = "LC_ALL=C unshare -U true 2>&1; echo rc=$?; test -r /proc/self/status && echo ok"
+	const enospc = "No space left on device"
+
+	tests := []struct {
+		name      string
+		bwrapArgs []string
+		// wantOutput is text that stdout must contain.
+		wantOutput []string
+		// wantErr, if set, is text the failed run's stderr must contain.
+		wantErr string
+	}{
+		{
+			name: "Default",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{"rc=0", "ok"},
+		},
+		{
+			name: "Disabled",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--disable-userns",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{enospc, "rc=1", "ok"},
+		},
+		{
+			name: "DisabledWithAssert",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--assert-userns-disabled",
+				"--disable-userns",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{enospc, "rc=1", "ok"},
+		},
+		{
+			// With CAP_SYS_RESOURCE, the command can write a positive value
+			// to max_user_namespaces, but that does not enable user namespaces.
+			name: "DisabledAfterSysctlWrite",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--disable-userns",
+				"--cap-add", "SYS_RESOURCE",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", "echo 0 > /proc/sys/user/max_user_namespaces && echo 100 > /proc/sys/user/max_user_namespaces && echo max=$(cat /proc/sys/user/max_user_namespaces) && " + tryUserns,
+			},
+			wantOutput: []string{"max=100", enospc, "rc=1", "ok"},
+		},
+		{
+			// Root with all capabilities cannot create a user namespace.
+			name: "DisabledForRootWithAllCaps",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--disable-userns",
+				"--uid", "0",
+				"--gid", "0",
+				"--cap-add", "ALL",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{enospc, "rc=1", "ok"},
+		},
+		{
+			name: "DisabledWithUnshareAll",
+			bwrapArgs: []string{
+				"--unshare-all",
+				"--disable-userns",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{enospc, "rc=1", "ok"},
+		},
+		{
+			name: "DisabledInNewPIDNamespace",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--disable-userns",
+				"--as-pid-1",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/sh", "-c", tryUserns,
+			},
+			wantOutput: []string{enospc, "rc=1", "ok"},
+		},
+		{
+			name: "DisableWithoutUnshareUser",
+			bwrapArgs: []string{
+				"--disable-userns",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/true",
+			},
+			wantErr: "--disable-userns is only valid with --unshare-user",
+		},
+		{
+			name: "AssertWithoutDisable",
+			bwrapArgs: []string{
+				"--unshare-user",
+				"--assert-userns-disabled",
+				"--ro-bind", "/", "/",
+				"--",
+				"/bin/true",
+			},
+			wantErr: "--assert-userns-disabled requires --disable-userns",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+
+			args := append([]string{
+				"--root", runRootDir,
+				"bwrap",
+			}, tc.bwrapArgs...)
+
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := testutil.RunCmd(cmd)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+				}
+				entries, readErr := os.ReadDir(runRootDir)
+				if readErr != nil {
+					t.Fatalf("os.ReadDir(%q) failed: %v", runRootDir, readErr)
+				}
+				if len(entries) != 0 {
+					t.Errorf("runRootDir %q is not empty after rejected invocation: %v", runRootDir, entries)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			for _, want := range tc.wantOutput {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("output = %q, want it to contain %q", stdout.String(), want)
+				}
+			}
+		})
+	}
+}

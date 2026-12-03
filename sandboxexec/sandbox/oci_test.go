@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -207,6 +208,31 @@ func TestSpecMountMode(t *testing.T) {
 			}
 			if !slices.Contains(opts, tc.wantOpt) {
 				t.Errorf("mount options = %v, want it to contain %q", opts, tc.wantOpt)
+			}
+		})
+	}
+}
+
+func TestSpecDisableUserNamespaces(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []sandbox.Option
+		want bool
+	}{
+		{name: "Default"},
+		{name: "Disabled", opts: []sandbox.Option{sandbox.WithoutUserNamespaceCreation()}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := sandbox.DebugSpec(tc.opts...)
+			if err != nil {
+				t.Fatalf("DebugSpec failed: %v", err)
+			}
+			val, ok := spec.Annotations[specutils.AnnotationDisableUserNamespaces]
+			if tc.want && val != "true" {
+				t.Errorf("annotation %s = %q, want %q", specutils.AnnotationDisableUserNamespaces, val, "true")
+			}
+			if !tc.want && ok {
+				t.Errorf("annotation %s = %q, want no annotation", specutils.AnnotationDisableUserNamespaces, val)
 			}
 		})
 	}

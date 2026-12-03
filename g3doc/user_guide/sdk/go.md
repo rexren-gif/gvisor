@@ -131,6 +131,17 @@ Configures whether networking is enabled inside the sandbox.
 
 > [!IMPORTANT] Enabling networking requires running as root.
 
+### WithoutUserNamespaceCreation
+
+```go
+func WithoutUserNamespaceCreation() Option
+```
+
+Prevents processes inside the sandbox from creating new user namespaces.
+`clone(2)`, `clone3(2)`, and `unshare(2)` with `CLONE_NEWUSER` fail with
+`ENOSPC`. `New` checks `runsc features` and returns an error if the configured
+`runsc` binary does not advertise the `dev.gvisor.disable-userns` annotation.
+
 --------------------------------------------------------------------------------
 
 For a practical example, see the [Quickstart](/docs/sdk/go/quickstart/).

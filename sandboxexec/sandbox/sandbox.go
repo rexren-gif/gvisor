@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,6 +88,10 @@ type Options struct {
 	skipLinuxSystemMounts bool
 	skipHostBinaryMounts  bool
 	skipBaseEnv           bool
+
+	// disableUserNamespaces prevents the sandboxed processes from creating
+	// user namespaces.
+	disableUserNamespaces bool
 
 	// Runtime behavior.
 	debug    bool
@@ -292,6 +297,18 @@ func WithoutBaseEnv() Option {
 	}
 }
 
+// WithoutUserNamespaceCreation prevents the sandboxed processes from creating
+// user namespaces. clone(2), clone3(2) and unshare(2) with CLONE_NEWUSER fail
+// with ENOSPC. New verifies via `runsc features` that the configured runsc
+// binary supports the "dev.gvisor.disable-userns"
+// (specutils.AnnotationDisableUserNamespaces) annotation and returns an error
+// if it does not.
+func WithoutUserNamespaceCreation() Option {
+	return func(o *Options) {
+		o.disableUserNamespaces = true
+	}
+}
+
 // WithStateDir sets the directory where the sandbox keeps its state. Close
 // removes the default directory, but leaves this one in place.
 func WithStateDir(dir string) Option {
@@ -355,6 +372,75 @@ func resolveRunscPath() (string, error) {
 	return path, nil
 }
 
+type annotationCheckKey struct {
+	path       string
+	dev        uint64
+	ino        uint64
+	size       int64
+	mtimeNano  int64
+	annotation string
+}
+
+var (
+	annotationCheckMu    sync.Mutex
+	annotationCheckCache = make(map[annotationCheckKey]bool)
+)
+
+// ensureRunscSupportsAnnotation verifies that runscBin advertises annotation
+// in `runsc features`. When runscBin is /proc/self/exe, the caller is the
+// runsc binary itself, so the check is skipped.
+func ensureRunscSupportsAnnotation(ctx context.Context, runscBin, annotation string) error {
+	if runscBin == "/proc/self/exe" {
+		return nil
+	}
+	var (
+		key      annotationCheckKey
+		cacheKey bool
+	)
+	if fi, err := os.Stat(runscBin); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			key = annotationCheckKey{
+				path:       runscBin,
+				dev:        uint64(st.Dev),
+				ino:        st.Ino,
+				size:       fi.Size(),
+				mtimeNano:  fi.ModTime().UnixNano(),
+				annotation: annotation,
+			}
+			cacheKey = true
+			annotationCheckMu.Lock()
+			supported, cached := annotationCheckCache[key]
+			annotationCheckMu.Unlock()
+			if cached {
+				if !supported {
+					return fmt.Errorf("runsc binary %q does not support annotation %q", runscBin, annotation)
+				}
+				return nil
+			}
+		}
+	}
+	out, err := exec.CommandContext(ctx, runscBin, "features").Output()
+	if err != nil {
+		return fmt.Errorf("checking %q features for annotation %q: %w", runscBin, annotation, err)
+	}
+	var feat struct {
+		Annotations map[string]string `json:"annotations"`
+	}
+	if err := json.Unmarshal(out, &feat); err != nil {
+		return fmt.Errorf("parsing %q features output: %w", runscBin, err)
+	}
+	_, supported := feat.Annotations[annotation]
+	if cacheKey {
+		annotationCheckMu.Lock()
+		annotationCheckCache[key] = supported
+		annotationCheckMu.Unlock()
+	}
+	if !supported {
+		return fmt.Errorf("runsc binary %q does not support annotation %q", runscBin, annotation)
+	}
+	return nil
+}
+
 // newOptions applies opts on top of the sandbox defaults.
 func newOptions(opts ...Option) (*Options, error) {
 	options := &Options{
@@ -375,6 +461,13 @@ func newOptions(opts ...Option) (*Options, error) {
 
 // toBundleConfig converts the resolved options into a bundleConfig.
 func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
+	if o.disableUserNamespaces {
+		annotations = maps.Clone(annotations)
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[specutils.AnnotationDisableUserNamespaces] = "true"
+	}
 	return bundleConfig{
 		ID:          o.id,
 		RuntimeDir:  o.runtimeDir,
@@ -587,6 +680,11 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	runscBin, err := resolveRunscPath()
 	if err != nil {
 		return nil, err
+	}
+	if options.disableUserNamespaces {
+		if err := ensureRunscSupportsAnnotation(ctx, runscBin, specutils.AnnotationDisableUserNamespaces); err != nil {
+			return nil, err
+		}
 	}
 	sb := &Sandbox{
 		id:            options.id,

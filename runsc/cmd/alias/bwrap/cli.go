@@ -64,6 +64,8 @@ const (
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
 	flagVersion       = "version"
+	flagDisableUserns = "disable-userns"
+	flagAssertUserns  = "assert-userns-disabled"
 )
 
 // bubblewrapVersion is the bubblewrap release that this personality's command
@@ -102,6 +104,8 @@ type Cli struct {
 	asPID1        bool
 	dev           string
 	version       bool
+	disableUserns bool
+	assertUserns  bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -149,13 +153,15 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
 	f.BoolVar(&c.version, flagVersion, false, "Print the version and exit.")
+	f.BoolVar(&c.disableUserns, flagDisableUserns, false, "Make the creation of user namespaces in the sandbox fail with ENOSPC (requires --unshare-user)")
+	f.BoolVar(&c.assertUserns, flagAssertUserns, false, "Fail unless --disable-userns is also given")
 
 	// Override the default usage function to print the custom usage message.
 	f.Usage = func() {
 		fmt.Fprint(f.Output(), c.Usage())
 		fmt.Fprint(f.Output(), "\nSupported flags:\n")
 		f.VisitAll(func(fl *flag.Flag) {
-			fmt.Fprintf(f.Output(), "  --%-20s %s\n", fl.Name, fl.Usage)
+			fmt.Fprintf(f.Output(), "  --%-24s %s\n", fl.Name, fl.Usage)
 		})
 	}
 }
@@ -253,6 +259,10 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagDisableUserns:
+			i, err = cfg.parseDisableUserns(bwrapArgs, i)
+		case flagAssertUserns:
+			i, err = cfg.parseAssertUsernsDisabled(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -524,6 +534,18 @@ func (c *bwrapConfig) parseNoopZeroArg(args []string, i int) (int, error) {
 // PID namespace, so this does not require --unshare-pid.
 func (c *bwrapConfig) parseAsPID1(args []string, i int) (int, error) {
 	c.AsPID1 = true
+	return i + 1, nil
+}
+
+// parseDisableUserns handles --disable-userns.
+func (c *bwrapConfig) parseDisableUserns(args []string, i int) (int, error) {
+	c.DisableUserns = true
+	return i + 1, nil
+}
+
+// parseAssertUsernsDisabled handles --assert-userns-disabled.
+func (c *bwrapConfig) parseAssertUsernsDisabled(args []string, i int) (int, error) {
+	c.AssertUsernsDisabled = true
 	return i + 1, nil
 }
 

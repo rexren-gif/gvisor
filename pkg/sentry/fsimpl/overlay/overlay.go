@@ -191,12 +191,20 @@ type filesystem struct {
 	creatorLandlock *vfs.LandlockDomain
 
 	// landlockWorkDir is the "work" directory that the filesystem created in
-	// its workdir, reached through the upper layer's private mount, if
-	// creatorLandlock is not nil and the workdir is on the upper layer's
-	// filesystem. The check of a copy-up's new upper file starts there; see
-	// copyUpWriteDir. The filesystem holds a reference on landlockWorkDir if
-	// landlockWorkDir.Ok(). landlockWorkDir is immutable.
+	// its workdir, or the workdir itself if makeWorkDir did not create one,
+	// reached through the upper layer's private mount, if creatorLandlock is
+	// not nil and the workdir is separate from the upper layer (see
+	// workdirIsSeparate). The check of a copy-up's new upper file starts
+	// there; see copyUpWriteDir. The filesystem holds a reference on
+	// landlockWorkDir if landlockWorkDir.Ok(). landlockWorkDir is immutable.
 	landlockWorkDir vfs.VirtualDentry
+
+	// landlockNoWorkDir is true if creatorLandlock is not nil and the
+	// filesystem was configured with a workdir, but has no landlockWorkDir
+	// because the workdir could not be resolved or is not separate from the
+	// upper layer. Copy-ups that are checked from the work directory are
+	// then denied; see copyUpWriteDir. landlockNoWorkDir is immutable.
+	landlockNoWorkDir bool
 
 	// landlockDetachDeleted is the result of LandlockDetachDeletedOnSave: true
 	// if the filesystem of any layer detaches the LandlockObjects of deleted
@@ -273,7 +281,8 @@ type createCredsKey struct {
 // the filesystem, and checks it whenever it opens a layer file. For
 // fsconfig(FSCONFIG_CMD_CREATE), creds are those of the task that called
 // fsopen(2), which may have had another domain. All other layer operations,
-// including the creation of the work directory, use creds without a domain.
+// including the removal and creation of the work directory, use creds without
+// a domain.
 func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
 	creatorLandlock := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx))
 	creds = creds.WithoutLandlockDomain()
@@ -302,8 +311,18 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	delete(mopts, "userxattr")
 
-	// workDir is the work directory in workdir, if creatorLandlock is not nil
-	// and the work directory could be resolved.
+	// upperDir is the directory named by the upperdir option, if it is
+	// given. The workdir is checked against it.
+	var upperDir vfs.VirtualDentry
+	defer func() {
+		if upperDir.Ok() {
+			upperDir.DecRef(ctx)
+		}
+	}()
+	// workDir is the directory from which copy-ups are checked, if
+	// creatorLandlock is not nil and the workdir is separate from the upper
+	// layer: the work directory in workdir, if makeWorkDir created and
+	// resolved it, or the workdir otherwise.
 	var workDir vfs.VirtualDentry
 	defer func() {
 		if workDir.Ok() {
@@ -374,8 +393,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: gofer filesystem used as overlay upper layer; enabling userxattr")
 			userXattr = true
 		}
+		upperDir = upperRoot
 		privateUpperRoot, err := clonePrivateMount(ctx, vfsObj, creds, upperRoot, false /* forceReadOnly */)
-		upperRoot.DecRef(ctx)
 		if err != nil {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to make private bind mount of upperdir %q: %v", upperPathname, err)
 			return nil, nil, err
@@ -453,46 +472,72 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		// Linux creates the "work" directory in `workdir`.
 		// Docker calls chown on it and fails if it doesn't
 		// exist.
-		workdirPath := fspath.Parse(workdirOpt + "/work")
+		workdirPath := fspath.Parse(workdirOpt)
 		workdirStart, err := resolveStart(vfsroot, vfscwd, workdirPath)
 		if err != nil {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q is relative, but the mount has no working directory", workdirOpt)
 			return nil, nil, err
 		}
-		if creatorLandlock != nil {
-			// The overlay reads the workdir's entries to clean it up, which
-			// needs LANDLOCK_ACCESS_FS_READ_DIR on it from the creator's
-			// domain.
-			wd, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
-				Root:               vfsroot,
-				Start:              workdirStart,
-				Path:               fspath.Parse(workdirOpt),
-				FollowFinalSymlink: true,
-			}, &vfs.GetDentryOptions{})
-			if err == nil {
-				err = creatorLandlock.CheckAccessFS(ctx, wd, linux.LANDLOCK_ACCESS_FS_READ_DIR, nil /* deferred */)
-				wd.DecRef(ctx)
-				if err != nil {
+		wd, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+			Root:               vfsroot,
+			Start:              workdirStart,
+			Path:               workdirPath,
+			FollowFinalSymlink: true,
+		}, &vfs.GetDentryOptions{})
+		if err != nil {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to resolve workdir %q: %v", workdirOpt, err)
+		} else {
+			defer wd.DecRef(ctx)
+			// Linux rejects a workdir that is not a directory.
+			stat, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+				Root:  wd,
+				Start: wd,
+			}, &vfs.StatOptions{
+				Mask: linux.STATX_TYPE,
+			})
+			if err != nil {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to stat workdir %q: %v", workdirOpt, err)
+				return nil, nil, err
+			}
+			if stat.Mode&linux.S_IFMT != linux.S_IFDIR {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q is not a directory", workdirOpt)
+				return nil, nil, linuxerr.EINVAL
+			}
+			if creatorLandlock != nil {
+				// The overlay reads the workdir's entries to clean it up, which
+				// needs LANDLOCK_ACCESS_FS_READ_DIR on it from the creator's
+				// domain.
+				if err := creatorLandlock.CheckAccessFS(ctx, wd, linux.LANDLOCK_ACCESS_FS_READ_DIR, nil /* deferred */); err != nil {
 					ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q: %v", workdirOpt, err)
 					return nil, nil, err
 				}
 			}
-		}
-		pop := vfs.PathOperation{
-			Root:               vfsroot,
-			Start:              workdirStart,
-			Path:               workdirPath,
-			FollowFinalSymlink: false,
-		}
-		mode := vfs.MkdirOptions{
-			Mode: linux.ModeUserAll,
-		}
-		if err := vfsObj.MkdirAt(ctx, creds, &pop, &mode); err != nil && err != linuxerr.EEXIST {
-			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to create %s/work: %v", workdirOpt, err)
-		}
-		if creatorLandlock != nil {
-			if vd, err := vfsObj.GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{}); err == nil {
-				workDir = vd
+			if workdirIsSeparate(upperDir, wd) {
+				workDir = makeWorkDir(ctx, vfsObj, creds, vfsroot, wd, workdirOpt, creatorLandlock != nil /* resolve */)
+				if !workDir.Ok() && creatorLandlock != nil {
+					// Checks from the workdir, a directory, get the same
+					// results as checks from a new work directory, which
+					// no rule names, and not those of the file at
+					// workdir/work that makeWorkDir could not replace.
+					wd.IncRef()
+					workDir = wd
+				}
+			} else {
+				// A file named "work" in wd may be in the upper layer, so it
+				// is not removed. Linux fails the creation of such an
+				// overlay with EINVAL; gVisor creates it, and creates the
+				// work directory if it does not exist, as it does for a
+				// workdir that it does not check.
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q is not in the upperdir's mount, or overlaps the upperdir; not replacing its work directory", workdirOpt)
+				if err := vfsObj.MkdirAt(ctx, creds, &vfs.PathOperation{
+					Root:  vfsroot,
+					Start: wd,
+					Path:  fspath.Parse("work"),
+				}, &vfs.MkdirOptions{
+					Mode: linux.ModeUserAll,
+				}); err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
+					ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to create %s/work: %v", workdirOpt, err)
+				}
 			}
 		}
 	}
@@ -539,9 +584,13 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	if creatorLandlock != nil {
 		creatorLandlock.IncRef()
-		if workDir.Ok() && fsopts.UpperRoot.Ok() && workDir.Mount().Filesystem() == fsopts.UpperRoot.Mount().Filesystem() {
+		// workdirIsSeparate ensured that workDir is in upperDir's mount, so
+		// it is in the upper layer's filesystem.
+		if workDir.Ok() {
 			fs.landlockWorkDir = vfs.MakeVirtualDentry(fsopts.UpperRoot.Mount(), workDir.Dentry())
 			fs.landlockWorkDir.IncRef()
+		} else if haveWorkdir {
+			fs.landlockNoWorkDir = true
 		}
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
@@ -686,6 +735,94 @@ func resolveStart(vfsroot, vfscwd vfs.VirtualDentry, path fspath.Path) (vfs.Virt
 		return vfs.VirtualDentry{}, linuxerr.EINVAL
 	}
 	return vfscwd, nil
+}
+
+// workdirIsSeparate returns true if the workdir wd is in the same mount as
+// the upper layer directory upper, and neither is wd, an ancestor of wd, or a
+// descendant of wd. Linux fails the creation of an overlay with EINVAL
+// otherwise. makeWorkDir may remove a file from wd only if wd is separate,
+// since otherwise the file may be in the upper layer, or be the upper layer.
+//
+// Preconditions: The caller holds references on upper and wd.
+func workdirIsSeparate(upper, wd vfs.VirtualDentry) bool {
+	if !upper.Ok() || wd.Mount() != upper.Mount() {
+		return false
+	}
+	impl := wd.Mount().Filesystem().Impl()
+	return !impl.IsDescendant(wd, upper) && !impl.IsDescendant(upper, wd)
+}
+
+// makeWorkDir creates the "work" directory in the workdir wd with creds. If
+// a file named "work" already exists in wd, makeWorkDir removes it first and
+// then creates a new directory, so that the work directory has no previous
+// contents and no previous identity. It removes a non-directory, including a
+// symbolic link, without following it, and an empty directory. It does not
+// remove a directory that is not empty. If it cannot remove or create the
+// directory, it logs the error and continues without a work directory.
+// The caller must ensure that removing a file from wd removes nothing from
+// the upper layer; see workdirIsSeparate.
+//
+// If resolve is true, makeWorkDir returns the directory that it created, with
+// a reference taken for the caller; otherwise, or if it creates no directory,
+// it returns an empty VirtualDentry. vfs.VirtualFilesystem.MkdirAt does not
+// return the new directory, so makeWorkDir resolves "work" in wd again, and
+// returns the result only if it is a directory in wd's mount, which therefore
+// has wd as its parent, and if no Landlock rule names it. A rule can name only
+// a file that has a vfs.LandlockObject, and a new directory has none. So
+// even if another directory has replaced the new one since MkdirAt, every
+// Landlock check that starts at the result gets the same result as for the
+// new directory: no rule names either, and the ancestor walk continues at
+// wd.
+//
+// Preconditions: The caller holds references on root and wd.
+func makeWorkDir(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root, wd vfs.VirtualDentry, workdirOpt string, resolve bool) vfs.VirtualDentry {
+	pop := vfs.PathOperation{
+		Root:  root,
+		Start: wd,
+		Path:  fspath.Parse("work"),
+	}
+	opts := vfs.MkdirOptions{
+		Mode: linux.ModeUserAll,
+	}
+	err := vfsObj.MkdirAt(ctx, creds, &pop, &opts)
+	if linuxerr.Equals(linuxerr.EEXIST, err) {
+		// RmdirAt fails with ENOTDIR for a non-directory, and with
+		// ENOTEMPTY for a directory that is not empty. Neither RmdirAt nor
+		// UnlinkAt follows a final symbolic link.
+		err = vfsObj.RmdirAt(ctx, creds, &pop)
+		if linuxerr.Equals(linuxerr.ENOTDIR, err) {
+			err = vfsObj.UnlinkAt(ctx, creds, &pop)
+		}
+		if err != nil {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to remove existing %s/work: %v", workdirOpt, err)
+			return vfs.VirtualDentry{}
+		}
+		err = vfsObj.MkdirAt(ctx, creds, &pop, &opts)
+	}
+	if err != nil {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to create %s/work: %v", workdirOpt, err)
+		return vfs.VirtualDentry{}
+	}
+	if !resolve {
+		return vfs.VirtualDentry{}
+	}
+	vd, err := vfsObj.GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
+	if err != nil {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to resolve %s/work: %v", workdirOpt, err)
+		return vfs.VirtualDentry{}
+	}
+	stat, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+		Root:  vd,
+		Start: vd,
+	}, &vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+	})
+	if err != nil || vd.Mount() != wd.Mount() || stat.Mode&linux.S_IFMT != linux.S_IFDIR || vd.Dentry().LookupLandlockObject() != nil {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: %s/work may have been replaced since its creation; not using it for Landlock checks", workdirOpt)
+		vd.DecRef(ctx)
+		return vfs.VirtualDentry{}
+	}
+	return vd
 }
 
 // clonePrivateMount creates a non-recursive bind mount rooted at vd, not
@@ -1234,14 +1371,20 @@ func (fs *filesystem) checkLayerOpen(ctx context.Context, vd vfs.VirtualDentry, 
 // copyUpWriteDir returns the directory from which the check of a copy-up's
 // new upper file in the copied-up directory parent starts: fs.landlockWorkDir
 // if fs has one, since Linux creates the new file in the work directory and
-// moves it into place, and parent's upper layer directory otherwise.
+// moves it into place, and parent's upper layer directory if fs has no
+// workdir. If fs has a workdir but no fs.landlockWorkDir (see
+// fs.landlockNoWorkDir), no directory gives the checks of the work
+// directory, so copyUpWriteDir returns EACCES.
 //
 // Preconditions: parent has been copied up.
-func (fs *filesystem) copyUpWriteDir(parent *dentry) vfs.VirtualDentry {
+func (fs *filesystem) copyUpWriteDir(parent *dentry) (vfs.VirtualDentry, error) {
 	if fs.landlockWorkDir.Ok() {
-		return fs.landlockWorkDir
+		return fs.landlockWorkDir, nil
 	}
-	return parent.upperVD
+	if fs.landlockNoWorkDir {
+		return vfs.VirtualDentry{}, linuxerr.EACCES
+	}
+	return parent.upperVD, nil
 }
 
 // contextID is this package's type for context.Context.Value keys.

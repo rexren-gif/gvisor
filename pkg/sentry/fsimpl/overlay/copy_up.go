@@ -479,10 +479,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 // topmost lower file, against d.fs.creatorLandlock. The copy-up needs
 // LANDLOCK_ACCESS_FS_READ_FILE on the lower file, then
 // LANDLOCK_ACCESS_FS_WRITE_FILE on the new upper file, checked from
-// d.fs.copyUpWriteDir(parent). A file whose size is known to be 0 has no data
-// to copy, so it needs neither right; a file whose filesystem reports no size,
-// as many synthetic files do, needs both. For example, chmod(2) of a non-empty
-// lower file fails with EACCES if the creator's domain denies reading it.
+// d.fs.copyUpWriteDir(parent), which may deny it. A file whose size is known
+// to be 0 has no data to copy, so it needs neither right; a file whose
+// filesystem reports no size, as many synthetic files do, needs both. For
+// example, chmod(2) of a non-empty lower file fails with EACCES if the
+// creator's domain denies reading it.
 //
 // Preconditions: d.copyMu must be locked for writing. oldStat.Mask was
 // requested with linux.STATX_SIZE.
@@ -493,7 +494,11 @@ func (d *dentry) checkCopyUpData(ctx context.Context, parent *dentry, oldStat *l
 	if err := d.fs.checkLayerAccess(ctx, d.lowerVDs[0], linux.LANDLOCK_ACCESS_FS_READ_FILE); err != nil {
 		return err
 	}
-	return d.fs.checkLayerAccess(ctx, d.fs.copyUpWriteDir(parent), linux.LANDLOCK_ACCESS_FS_WRITE_FILE)
+	writeDir, err := d.fs.copyUpWriteDir(parent)
+	if err != nil {
+		return err
+	}
+	return d.fs.checkLayerAccess(ctx, writeDir, linux.LANDLOCK_ACCESS_FS_WRITE_FILE)
 }
 
 // mustCopyXattr returns true if a copy-up failure on the given xattr must

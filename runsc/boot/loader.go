@@ -672,6 +672,10 @@ func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
+	disableUserns, err := specutils.UserNamespacesDisabled(args.Spec)
+	if err != nil {
+		return nil, err
+	}
 	stopProfilingRuntime := profile.Start(args.ProfileOpts)
 	stopProfiling := func() {
 		stopProfilingRuntime()
@@ -891,6 +895,9 @@ func New(args Args) (*Loader, error) {
 	}
 
 	rootUserNs := auth.NewRootUserNamespace()
+	if disableUserns {
+		rootUserNs.DisableUserNamespaces()
+	}
 	var creds *auth.Credentials
 	if !args.NoRootContainer {
 		creds = getRootCredentials(args.Spec, args.Conf, rootUserNs)
@@ -1555,6 +1562,24 @@ func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.
 	return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", cid, need, l.hostFS)
 }
 
+func (l *Loader) checkDisableUserNamespaces(spec *specs.Spec, cid string) error {
+	if spec == nil {
+		return nil
+	}
+	if _, ok := spec.Annotations[specutils.AnnotationDisableUserNamespaces]; !ok {
+		return nil
+	}
+	disableUserns, err := specutils.UserNamespacesDisabled(spec)
+	if err != nil {
+		return err
+	}
+	sandboxDisabled := l.k.RootUserNamespace().UserNamespacesDisabled()
+	if disableUserns != sandboxDisabled {
+		return fmt.Errorf("container %q sets %s=%t, which conflicts with the sandbox setting %t", cid, specutils.AnnotationDisableUserNamespaces, disableUserns, sandboxDisabled)
+	}
+	return nil
+}
+
 func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	if hostFS < filter.HostFSNone || hostFS > filter.HostFSReadWrite {
 		return fmt.Errorf("invalid host filesystem access level: %v", hostFS)
@@ -1864,6 +1889,9 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	}
 
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
+		return err
+	}
+	if err := l.checkDisableUserNamespaces(spec, cid); err != nil {
 		return err
 	}
 

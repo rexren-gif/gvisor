@@ -16,11 +16,14 @@ package sandbox_test
 
 import (
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -209,5 +212,59 @@ func TestSpecMountMode(t *testing.T) {
 				t.Errorf("mount options = %v, want it to contain %q", opts, tc.wantOpt)
 			}
 		})
+	}
+}
+
+func TestSpecSymlinks(t *testing.T) {
+	spec, err := sandbox.DebugSpec(
+		sandbox.WithSymlinks(
+			sandbox.Symlink{Target: "/run", Path: "/var/run"},
+			sandbox.Symlink{Target: "usr/lib", Path: "lib/"},
+		),
+		sandbox.WithSymlinks(sandbox.Symlink{Target: "x", Path: "/var/l"}),
+	)
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	got, err := specutils.FileOps(spec, &config.Config{FileOpsAnnotation: config.FileOpsAnnotationEnabled})
+	if err != nil {
+		t.Fatalf("specutils.FileOps failed: %v", err)
+	}
+	mode := uint32(0700)
+	want := []specutils.FileOp{
+		{Dir: &specutils.Dir{Path: "/var", Mode: &mode}},
+		{Symlink: &specutils.Symlink{Target: "/run", Path: "/var/run"}},
+		{Symlink: &specutils.Symlink{Target: "usr/lib", Path: "/lib"}},
+		{Dir: &specutils.Dir{Path: "/var", Mode: &mode}},
+		{Symlink: &specutils.Symlink{Target: "x", Path: "/var/l"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("file operations = %+v, want %+v", got, want)
+	}
+
+	spec, err = sandbox.DebugSpec()
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	if _, ok := spec.Annotations[specutils.AnnotationFileOps]; ok {
+		t.Errorf("spec without file operations has annotation %s", specutils.AnnotationFileOps)
+	}
+
+	for _, link := range []sandbox.Symlink{
+		{Path: "/l"},
+		{Target: "x"},
+		{Target: "x", Path: "/"},
+		{Target: "x", Path: "/a/../b"},
+		{Target: "x\x00y", Path: "/l"},
+		{Target: "x", Path: "/l\x00"},
+		{Target: "x\x80", Path: "/l"},
+		{Target: "x", Path: "/l\xff"},
+		{Target: strings.Repeat("a", 4096), Path: "/l"},
+		{Target: "x", Path: "/" + strings.Repeat("a", 4095)},
+		{Target: "x", Path: strings.Repeat("a", 4095)},
+	} {
+		if _, err := sandbox.DebugSpec(sandbox.WithSymlinks(link)); err == nil {
+			t.Errorf("DebugSpec(WithSymlinks(%+v)) succeeded, want error", link)
+		}
 	}
 }

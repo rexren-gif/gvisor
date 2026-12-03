@@ -497,3 +497,108 @@ func TestExecNewPIDNamespace(t *testing.T) {
 		t.Errorf("command without WithExecNewPIDNamespace ran as PID 1")
 	}
 }
+
+func TestWithoutUserNamespaceCreation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Disabled", func(t *testing.T) {
+		sb, err := sandbox.New(ctx,
+			sandbox.WithNetwork(sandbox.NetworkModeNone),
+			sandbox.WithoutUserNamespaceCreation(),
+		)
+		if err != nil {
+			t.Fatalf("sandbox.New failed: %v", err)
+		}
+		defer sb.Close(ctx)
+
+		res, err := sb.Exec(ctx, []string{"/bin/sh", "-c", "LC_ALL=C unshare -U true"})
+		if err != nil {
+			t.Fatalf("Exec failed: %v", err)
+		}
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, "No space left on device") {
+			t.Errorf("unshare -U: exit=%d stderr=%q, want non-zero with ENOSPC", res.ExitCode, res.Stderr)
+		}
+	})
+
+	t.Run("WithRootfsTarSnapshot", func(t *testing.T) {
+		tempDir := t.TempDir()
+		storageDir := filepath.Join(tempDir, "storage")
+		if err := os.MkdirAll(storageDir, 0700); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		storage, err := sandbox.NewFilesystemStorage(storageDir)
+		if err != nil {
+			t.Fatalf("NewFilesystemStorage failed: %v", err)
+		}
+
+		sbA, err := sandbox.New(ctx,
+			sandbox.WithRuntimeDir(filepath.Join(tempDir, "runtime-a")),
+			sandbox.WithNetwork(sandbox.NetworkModeNone),
+		)
+		if err != nil {
+			t.Fatalf("sandbox.New A failed: %v", err)
+		}
+		defer sbA.Close(ctx)
+		execOutput(ctx, t, sbA, "/bin/sh", "-c", "echo marker > /snapshot_marker.txt")
+		snapshot, err := sbA.Snapshot(ctx, sandbox.RootfsTarSnapshot, storage)
+		if err != nil {
+			t.Fatalf("Snapshot failed: %v", err)
+		}
+
+		sbB, err := sandbox.New(ctx,
+			sandbox.WithRuntimeDir(filepath.Join(tempDir, "runtime-b")),
+			sandbox.WithNetwork(sandbox.NetworkModeNone),
+			sandbox.WithSnapshot(snapshot),
+			sandbox.WithoutUserNamespaceCreation(),
+		)
+		if err != nil {
+			t.Fatalf("sandbox.New B failed: %v", err)
+		}
+		defer sbB.Close(ctx)
+
+		if got := strings.TrimSpace(execOutput(ctx, t, sbB, "cat", "/snapshot_marker.txt")); got != "marker" {
+			t.Errorf("snapshot marker = %q, want %q", got, "marker")
+		}
+		res, err := sbB.Exec(ctx, []string{"/bin/sh", "-c", "LC_ALL=C unshare -U true"})
+		if err != nil {
+			t.Fatalf("Exec failed: %v", err)
+		}
+		if res.ExitCode == 0 || !strings.Contains(res.Stderr, "No space left on device") {
+			t.Errorf("unshare -U: exit=%d stderr=%q, want non-zero with ENOSPC", res.ExitCode, res.Stderr)
+		}
+	})
+
+	t.Run("UnsupportedRunsc", func(t *testing.T) {
+		fakeRunsc := filepath.Join(t.TempDir(), "fake-runsc")
+		if err := os.WriteFile(fakeRunsc, []byte("#!/bin/sh\nif [ \"$1\" = \"features\" ]; then echo '{\"annotations\":{}}'; exit 0; fi\nexit 1\n"), 0755); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		t.Setenv(sandbox.RunscPathEnvVar, fakeRunsc)
+
+		sb, err := sandbox.New(ctx, sandbox.WithoutUserNamespaceCreation())
+		if err == nil {
+			sb.Close(ctx)
+			t.Fatalf("sandbox.New succeeded with unsupported runsc binary, want error")
+		}
+		if !strings.Contains(err.Error(), "dev.gvisor.disable-userns") {
+			t.Errorf("sandbox.New error = %v, want error mentioning dev.gvisor.disable-userns", err)
+		}
+	})
+
+	t.Run("FeaturesCommandFails", func(t *testing.T) {
+		fakeRunsc := filepath.Join(t.TempDir(), "fake-runsc-fail")
+		if err := os.WriteFile(fakeRunsc, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		t.Setenv(sandbox.RunscPathEnvVar, fakeRunsc)
+
+		sb, err := sandbox.New(ctx, sandbox.WithoutUserNamespaceCreation())
+		if err == nil {
+			sb.Close(ctx)
+			t.Fatalf("sandbox.New succeeded when runsc features failed, want error")
+		}
+		if !strings.Contains(err.Error(), "dev.gvisor.disable-userns") {
+			t.Errorf("sandbox.New error = %v, want error mentioning dev.gvisor.disable-userns", err)
+		}
+	})
+}

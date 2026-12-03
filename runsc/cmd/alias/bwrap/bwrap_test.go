@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -174,6 +175,103 @@ func TestSandboxOptions(t *testing.T) {
 				Args: []string{"ls"},
 			},
 			errContains: "--uid requires --unshare-user",
+		},
+		{
+			name: "DisableUserns",
+			cfg: &bwrapConfig{
+				Env:                  os.Environ(),
+				UID:                  -1,
+				GID:                  -1,
+				UnshareUser:          true,
+				DisableUserns:        true,
+				AssertUsernsDisabled: true,
+				Args:                 []string{"id"},
+			},
+			wantSpec: specs.Spec{
+				Annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+				Root:        &specs.Root{Path: "rootfs"},
+				Process:     &specs.Process{Cwd: "/", User: specs.User{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+				),
+				Linux: &specs.Linux{
+					Namespaces:  []specs.LinuxNamespace{{Type: specs.UserNamespace}},
+					UIDMappings: wantIDMappings(uint32(os.Getuid()), sudoUID),
+					GIDMappings: wantIDMappings(uint32(os.Getgid()), sudoGID),
+				},
+			},
+		},
+		{
+			name: "DisableUsernsWithoutUnshareUser",
+			cfg: &bwrapConfig{
+				Env:           os.Environ(),
+				UID:           -1,
+				GID:           -1,
+				DisableUserns: true,
+				Args:          []string{"ls"},
+			},
+			errContains: "--disable-userns is only valid with --unshare-user",
+		},
+		{
+			// --unshare-all implies --unshare-user.
+			name: "DisableUsernsWithUnshareAll",
+			cfg: func() *bwrapConfig {
+				cfg, err := parseBwrapArgs([]string{"--unshare-all", "--disable-userns", "id"})
+				if err != nil {
+					t.Fatalf("parseBwrapArgs failed: %v", err)
+				}
+				return cfg
+			}(),
+			wantSpec: specs.Spec{
+				Annotations: map[string]string{specutils.AnnotationDisableUserNamespaces: "true"},
+				Root:        &specs.Root{Path: "rootfs"},
+				Process:     &specs.Process{Cwd: "/", User: specs.User{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+				),
+				Linux: &specs.Linux{
+					Namespaces:  []specs.LinuxNamespace{{Type: specs.UserNamespace}},
+					UIDMappings: wantIDMappings(uint32(os.Getuid()), sudoUID),
+					GIDMappings: wantIDMappings(uint32(os.Getgid()), sudoGID),
+				},
+			},
+		},
+		{
+			name: "AssertUsernsDisabledAlone",
+			cfg: &bwrapConfig{
+				Env:                  os.Environ(),
+				UID:                  -1,
+				GID:                  -1,
+				AssertUsernsDisabled: true,
+				Args:                 []string{"ls"},
+			},
+			errContains: "--assert-userns-disabled requires --disable-userns",
+		},
+		{
+			name: "AssertUsernsDisabledWithoutDisableUserns",
+			cfg: &bwrapConfig{
+				Env:                  os.Environ(),
+				UID:                  -1,
+				GID:                  -1,
+				UnshareUser:          true,
+				AssertUsernsDisabled: true,
+				Args:                 []string{"ls"},
+			},
+			errContains: "--assert-userns-disabled requires --disable-userns",
+		},
+		{
+			name: "DisableUsernsAndAssertWithoutUnshareUser",
+			cfg: &bwrapConfig{
+				Env:                  os.Environ(),
+				UID:                  -1,
+				GID:                  -1,
+				DisableUserns:        true,
+				AssertUsernsDisabled: true,
+				Args:                 []string{"ls"},
+			},
+			errContains: "--disable-userns is only valid with --unshare-user",
 		},
 	}
 
@@ -560,6 +658,59 @@ func TestParseFlags(t *testing.T) {
 				GID:    -1,
 				AsPID1: true,
 				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A repeated flag has no further effect.
+			name: "DisableUserns",
+			args: []string{"--unshare-user", "--disable-userns", "--disable-userns", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:           os.Environ(),
+				UID:           -1,
+				GID:           -1,
+				UnshareUser:   true,
+				DisableUserns: true,
+				Args:          []string{"bash"},
+			},
+		},
+		{
+			// The order of the flags does not matter.
+			name: "AssertUsernsDisabled",
+			args: []string{"--assert-userns-disabled", "--unshare-user", "--disable-userns", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:                  os.Environ(),
+				UID:                  -1,
+				GID:                  -1,
+				UnshareUser:          true,
+				DisableUserns:        true,
+				AssertUsernsDisabled: true,
+				Args:                 []string{"bash"},
+			},
+		},
+		{
+			name:        "DisableUsernsAfterPerms",
+			args:        []string{"--perms", "0700", "--disable-userns", "bash"},
+			errContains: "--perms must be followed by an option that creates a file",
+		},
+		{
+			name: "DisableUsernsBeforeVersion",
+			args: []string{"--disable-userns", "--version"},
+			wantCfg: &bwrapConfig{
+				Env:           os.Environ(),
+				UID:           -1,
+				GID:           -1,
+				DisableUserns: true,
+				PrintVersion:  true,
+			},
+		},
+		{
+			name: "DisableUsernsAfterDoubleDash",
+			args: []string{"--", "echo", "--disable-userns", "--assert-userns-disabled"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"echo", "--disable-userns", "--assert-userns-disabled"},
 			},
 		},
 		{

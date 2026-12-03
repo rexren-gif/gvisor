@@ -98,6 +98,8 @@ application itself sits in a host namespace.
 | `--unshare-pid` | None | The Sentry always runs the command in its own process tree; host PIDs are never visible. | No-op, as above. |
 | `--unshare-uts` | None | The Sentry always owns the sandbox hostname; use `--hostname` to set it. | No-op, as above. |
 | `--unshare-cgroup` | None | The Sentry always presents its own `cgroupfs` at `/sys/fs/cgroup`. | No-op, as above. |
+| `--disable-userns` | None | The Sentry refuses to create user namespaces for the command and its descendants: `clone`, `clone3` and `unshare` with `CLONE_NEWUSER` fail with `ENOSPC`. `/proc/sys/user/max_user_namespaces` inside the sandbox cannot change this. Requires `--unshare-user`. | The setting does not depend on the host user namespace. `--unshare-all` without `--unshare-user` also meets the requirement, because it implies `--unshare-user`; native `bwrap` rejects that combination. |
+| `--assert-userns-disabled` | None | Fails before the sandbox starts unless `--disable-userns` is also given. | Only `--disable-userns` meets the check. The check does not examine the environment that runs `runsc`, for example an outer sandbox that already disables user namespaces. |
 
 <!-- mdformat on -->
 

@@ -1796,3 +1796,176 @@ func TestApplyResolvedMounts(t *testing.T) {
 		})
 	}
 }
+
+func TestOverlayLayersOf(t *testing.T) {
+	lower := func(dst string) string { return OverlayLowerOption + "=" + dst }
+	upper := func(dst string) string { return OverlayUpperOption + "=" + dst }
+	for _, tc := range []struct {
+		name       string
+		mount      specs.Mount
+		wantLayers *OverlayLayers
+		wantRest   []string
+		wantErr    string
+	}{
+		{
+			name:     "NotOverlay",
+			mount:    specs.Mount{Type: "bind", Options: []string{"ro"}},
+			wantRest: []string{"ro"},
+		},
+		{
+			name:    "NotOverlayWithLower",
+			mount:   specs.Mount{Type: "bind", Source: "/src", Options: []string{lower("/l")}},
+			wantErr: "only overlay mounts",
+		},
+		{
+			// runsc changes the type of a mount at /dev.
+			name:    "DevWithUpper",
+			mount:   specs.Mount{Type: "dev", Destination: "/dev", Options: []string{upper("/l/u")}},
+			wantErr: "only overlay mounts",
+		},
+		{
+			name:     "OverlayWithoutLayersAtDev",
+			mount:    specs.Mount{Type: "overlay", Destination: "/dev", Options: []string{"lowerdir=/a:/b"}},
+			wantRest: []string{"lowerdir=/a:/b"},
+		},
+		{
+			name:    "AtRoot",
+			mount:   specs.Mount{Type: "overlay", Destination: "/", Options: []string{lower("/l/0")}},
+			wantErr: "cannot be at",
+		},
+		{
+			name:    "AtDev",
+			mount:   specs.Mount{Type: "overlay", Destination: "/dev/", Options: []string{lower("/l/0")}},
+			wantErr: "cannot be at",
+		},
+		{
+			name:    "AtDevPts",
+			mount:   specs.Mount{Type: "overlay", Destination: "/dev/pts", Options: []string{lower("/l/0")}},
+			wantErr: "cannot be at",
+		},
+		{
+			name:       "BelowDev",
+			mount:      specs.Mount{Type: "overlay", Destination: "/dev/shm", Options: []string{lower("/l/0")}},
+			wantLayers: &OverlayLayers{Lowers: []string{"/l/0"}},
+		},
+		{
+			name:     "OverlayWithoutLayers",
+			mount:    specs.Mount{Type: "overlay", Options: []string{"lowerdir=/a:/b"}},
+			wantRest: []string{"lowerdir=/a:/b"},
+		},
+		{
+			name:       "LowersAndUpper",
+			mount:      specs.Mount{Type: "overlay", Options: []string{"noexec", lower("/l/0"), lower("/l/1"), upper("/l/u")}},
+			wantLayers: &OverlayLayers{Lowers: []string{"/l/0", "/l/1"}, Upper: "/l/u"},
+			wantRest:   []string{"noexec"},
+		},
+		{
+			name:       "ReadOnly",
+			mount:      specs.Mount{Type: "overlay", Options: []string{"ro", lower("/l/0"), lower("/l/1")}},
+			wantLayers: &OverlayLayers{Lowers: []string{"/l/0", "/l/1"}},
+			wantRest:   []string{"ro"},
+		},
+		{
+			name:    "ReadOnlyOneLower",
+			mount:   specs.Mount{Type: "overlay", Options: []string{"ro", lower("/l/0")}},
+			wantErr: "needs 2 or more",
+		},
+		{
+			name:    "ReadOnlyUpper",
+			mount:   specs.Mount{Type: "overlay", Options: []string{"ro", lower("/l/0"), lower("/l/1"), upper("/l/u")}},
+			wantErr: "cannot have",
+		},
+		{
+			name:    "UpperOnly",
+			mount:   specs.Mount{Type: "overlay", Options: []string{upper("/l/u")}},
+			wantErr: "no " + OverlayLowerOption,
+		},
+		{
+			name:    "TwoUppers",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/l/0"), upper("/l/u"), upper("/l/v")}},
+			wantErr: "more than one",
+		},
+		{
+			name:    "RelativeLayer",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("l/0")}},
+			wantErr: "not a clean absolute path",
+		},
+		{
+			name:    "UncleanLayer",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/l/../0")}},
+			wantErr: "not a clean absolute path",
+		},
+		{
+			name:    "RepeatedLayer",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/l/0"), upper("/l/0")}},
+			wantErr: "more than once",
+		},
+		{
+			name:    "BareLowerOption",
+			mount:   specs.Mount{Type: "overlay", Options: []string{OverlayLowerOption}},
+			wantErr: "not a clean absolute path",
+		},
+		{
+			name:    "BareUpperOption",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/l/0"), OverlayUpperOption}},
+			wantErr: "not a clean absolute path",
+		},
+		{
+			name:    "RootLowerLayer",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/")}},
+			wantErr: `cannot use "/" as a layer`,
+		},
+		{
+			name:    "RootUpperLayer",
+			mount:   specs.Mount{Type: "overlay", Options: []string{lower("/l/0"), upper("/")}},
+			wantErr: `cannot use "/" as a layer`,
+		},
+		{
+			name:    "BindOptionOnOverlay",
+			mount:   specs.Mount{Type: "overlay", Source: "overlay", Options: []string{"bind", lower("/l/0")}},
+			wantErr: `cannot have the "bind" option`,
+		},
+		{
+			name:    "RbindOptionOnOverlay",
+			mount:   specs.Mount{Type: "overlay", Source: "overlay", Options: []string{"rbind", lower("/l/0")}},
+			wantErr: `cannot have the "rbind" option`,
+		},
+		{
+			name: "TooManyLowerLayers",
+			mount: func() specs.Mount {
+				opts := make([]string, 0, maxOverlayLowerLayers+1)
+				for i := range maxOverlayLowerLayers + 1 {
+					opts = append(opts, lower(fmt.Sprintf("/l/%d", i)))
+				}
+				return specs.Mount{Type: "overlay", Options: opts}
+			}(),
+			wantErr: "maximum 500",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers, rest, err := OverlayLayersOf(tc.mount)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("OverlayLayersOf() = %v, want error containing %q", err, tc.wantErr)
+				}
+				m := tc.mount
+				if m.Destination == "" {
+					m.Destination = "/mnt"
+				}
+				if verr := validateMount(&m); verr == nil {
+					t.Errorf("validateMount() = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OverlayLayersOf() failed: %v", err)
+			}
+			if !reflect.DeepEqual(layers, tc.wantLayers) {
+				t.Errorf("OverlayLayersOf() layers = %+v, want %+v", layers, tc.wantLayers)
+			}
+			if !reflect.DeepEqual(rest, tc.wantRest) {
+				t.Errorf("OverlayLayersOf() rest = %q, want %q", rest, tc.wantRest)
+			}
+		})
+	}
+}

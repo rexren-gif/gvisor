@@ -64,6 +64,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "special_file_fd_mutex",
+    out = "special_file_fd_mutex.go",
+    package = "overlay",
+    prefix = "specialFileFD",
+)
+
+declare_mutex(
     name = "dir_fd_mutex",
     out = "dir_fd_mutex.go",
     nested_lock_names = [
@@ -146,6 +153,8 @@ go_library(
         "rename_rwmutex.go",
         "req_file_fd_mutex.go",
         "save_restore.go",
+        "special_file.go",
+        "special_file_fd_mutex.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/sentry/checkpoint",

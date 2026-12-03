@@ -18,7 +18,7 @@
 //
 // Lock order:
 //
-//	directoryFD.mu / regularFileFD.mu
+//	directoryFD.mu / regularFileFD.mu / specialFileFD.mu
 //		filesystem.renameMu
 //			dentry.dirMu
 //		    dentry.copyMu

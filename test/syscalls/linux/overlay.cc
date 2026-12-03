@@ -15,13 +15,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/fuse.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -34,6 +37,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
@@ -59,10 +63,13 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/pty_util.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/timer_util.h"
 
 ABSL_FLAG(int32_t, scratch_uid, 65534, "scratch UID");
 
@@ -1344,6 +1351,199 @@ TEST_F(OverlayFileTest, MmapDevZero) {
       Open(MergedPath("zero_lower"), O_RDONLY | O_CLOEXEC));
   Mapping const lower_map = ASSERT_NO_ERRNO_AND_VALUE(
       Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_SHARED, lower_fd.get(), 0));
+}
+
+// Opening a writer on an empty overlay FIFO neither signals nor wakes an
+// O_ASYNC reader; only data written to the FIFO does.
+TEST_F(OverlayFileTest, FifoWriterOpenDoesNotSignalAsyncReader) {
+  ASSERT_THAT(mkfifo(UpperPath("fifo").c_str(), 0666), SyscallSucceeds());
+  ASSERT_NO_ERRNO(MountOverlay());
+  const std::string fifo = MergedPath("fifo");
+
+  // Keep SIGIO pending so that the test can check for it, and catch any SIGIO
+  // that is still pending when the test unblocks it.
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  const Cleanup handler = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGIO, sa));
+  sigset_t sigio;
+  sigemptyset(&sigio);
+  sigaddset(&sigio, SIGIO);
+  const Cleanup mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, sigio));
+  const FileDescriptor reader =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(fifo, O_RDONLY | O_NONBLOCK));
+  const struct f_owner_ex owner = {
+      .type = F_OWNER_TID,
+      .pid = static_cast<pid_t>(syscall(SYS_gettid)),
+  };
+  ASSERT_THAT(fcntl(reader.get(), F_SETOWN_EX, &owner), SyscallSucceeds());
+  ASSERT_THAT(fcntl(reader.get(), F_SETFL, O_NONBLOCK | O_ASYNC),
+              SyscallSucceeds());
+
+  const FileDescriptor writer =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(fifo, O_WRONLY | O_NONBLOCK));
+  const struct timespec no_wait = {};
+  EXPECT_THAT(sigtimedwait(&sigio, nullptr, &no_wait),
+              SyscallFailsWithErrno(EAGAIN));
+  struct pollfd pfd = {.fd = reader.get(), .events = POLLIN};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(sigtimedwait(&sigio, nullptr, &no_wait),
+              SyscallSucceedsWithValue(SIGIO));
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN);
+}
+
+// Opening and closing an overlay FIFO generates one IN_OPEN and one
+// IN_CLOSE_WRITE event for the overlay file.
+TEST_F(OverlayFileTest, FifoOpenGeneratesOneInotifyEventPerOpenAndClose) {
+  ASSERT_THAT(mkfifo(UpperPath("fifo").c_str(), 0666), SyscallSucceeds());
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  int inotify_fd;
+  ASSERT_THAT(inotify_fd = inotify_init1(IN_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor inotify(inotify_fd);
+  // O_TRUNC and IN_MODIFY keep a repeated IN_OPEN event from being merged
+  // with the first one. IN_MODIFY events are not checked.
+  ASSERT_THAT(inotify_add_watch(inotify.get(), o_.merged.c_str(),
+                                IN_OPEN | IN_MODIFY | IN_CLOSE),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(Open(MergedPath("fifo"), O_RDWR | O_TRUNC));
+
+  alignas(struct inotify_event) char
+      buf[8 * (sizeof(struct inotify_event) + NAME_MAX + 1)];
+  const ssize_t len = read(inotify.get(), buf, sizeof(buf));
+  ASSERT_THAT(len, SyscallSucceeds());
+  std::vector<uint32_t> masks;
+  for (ssize_t off = 0; off < len;) {
+    const auto* ev = reinterpret_cast<const struct inotify_event*>(buf + off);
+    EXPECT_STREQ(ev->name, "fifo");
+    if (ev->mask != IN_MODIFY) {
+      masks.push_back(ev->mask);
+    }
+    off += sizeof(struct inotify_event) + ev->len;
+  }
+  EXPECT_THAT(masks, ::testing::ElementsAre(IN_OPEN, IN_CLOSE_WRITE));
+}
+
+// A blocking FIFO open that a signal interrupts generates no inotify events,
+// whether the FIFO is opened through an overlay or on the tmpfs below it.
+TEST_F(OverlayFileTest, InterruptedFifoOpenGeneratesNoInotifyEvents) {
+  const DisableSave ds;  // Asserting EINTR.
+  ASSERT_THAT(mkfifo(UpperPath("fifo").c_str(), 0666), SyscallSucceeds());
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  const Cleanup handler =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const Cleanup mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = SIGUSR1;
+  sev.sigev_notify_thread_id = gettid();
+  const IntervalTimer timer =
+      ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+
+  int inotify_fd;
+  ASSERT_THAT(inotify_fd = inotify_init1(IN_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor inotify(inotify_fd);
+  for (const std::string& dir : {o_.upper, o_.merged}) {
+    ASSERT_THAT(inotify_add_watch(inotify.get(), dir.c_str(), IN_ALL_EVENTS),
+                SyscallSucceeds());
+  }
+
+  // The timer is periodic, so that every open is interrupted even if a signal
+  // arrives before the open starts to wait.
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = its.it_interval.tv_nsec = 100 * 1000 * 1000;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+  for (const std::string& fifo : {UpperPath("fifo"), MergedPath("fifo")}) {
+    for (int flags : {O_RDONLY, O_WRONLY}) {
+      SCOPED_TRACE(absl::StrCat(fifo, " flags ", flags));
+      EXPECT_THAT(open(fifo.c_str(), flags), SyscallFailsWithErrno(EINTR));
+    }
+  }
+  ASSERT_NO_ERRNO(timer.Set(0, itimerspec{}));
+  char buf[sizeof(struct inotify_event) + NAME_MAX + 1];
+  EXPECT_THAT(read(inotify.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// Opening a 5:0 (/dev/tty) node through an overlay gives a descriptor whose
+// metadata is that of the overlay node, not of the controlling terminal.
+TEST_F(OverlayFileTest, ControllingTerminalNodeMetadataIsTheNode) {
+  int ret = mknod(LowerPath("tty").c_str(), S_IFCHR | 0644, makedev(5, 0));
+  // CAP_MKNOD is required in the initial user namespace on Linux; native tests
+  // running in a user namespace cannot create device nodes.
+  SKIP_IF(Value(ret, SyscallFailsWithErrno(EPERM)));
+  ASSERT_THAT(ret, SyscallSucceeds());
+  ASSERT_NO_ERRNO(MountOverlay());
+  const std::string tty = MergedPath("tty");
+
+  const FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+  const FileDescriptor replica =
+      ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master, O_RDWR | O_NOCTTY));
+  struct stat replica_before;
+  ASSERT_THAT(fstat(replica.get(), &replica_before), SyscallSucceeds());
+
+  EXPECT_THAT(InForkedProcess([&] {
+                // Make the replica the controlling terminal of a new session.
+                TEST_PCHECK(setsid() >= 0);
+                TEST_PCHECK(ioctl(replica.get(), TIOCSCTTY, 0) == 0);
+                const int fd = open(tty.c_str(), O_RDWR);
+                TEST_PCHECK(fd >= 0);
+                struct stat fd_st, path_st;
+                TEST_PCHECK(fstat(fd, &fd_st) == 0);
+                TEST_PCHECK(stat(tty.c_str(), &path_st) == 0);
+                TEST_CHECK(fd_st.st_rdev == makedev(5, 0));
+                TEST_CHECK(fd_st.st_dev == path_st.st_dev);
+                TEST_CHECK(fd_st.st_ino == path_st.st_ino);
+                TEST_PCHECK(fchmod(fd, 0600) == 0);
+                TEST_PCHECK(stat(tty.c_str(), &path_st) == 0);
+                TEST_CHECK((path_st.st_mode & 07777) == 0600);
+                TEST_PCHECK(close(fd) == 0);
+              }),
+              IsPosixErrorOkAndHolds(0));
+
+  struct stat replica_after;
+  ASSERT_THAT(fstat(replica.get(), &replica_after), SyscallSucceeds());
+  EXPECT_EQ(replica_after.st_mode, replica_before.st_mode);
+}
+
+// A FUSE filesystem can be mounted with, and its connection cloned to,
+// /dev/fuse descriptors opened through an overlay.
+TEST_F(OverlayFileTest, FuseDeviceOpenedThroughOverlay) {
+  int ret = mknod(LowerPath("fuse").c_str(), S_IFCHR | 0666, makedev(10, 229));
+  // CAP_MKNOD is required in the initial user namespace on Linux; native tests
+  // running in a user namespace cannot create device nodes.
+  SKIP_IF(Value(ret, SyscallFailsWithErrno(EPERM)));
+  ASSERT_THAT(ret, SyscallSucceeds());
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  const FileDescriptor fd1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(MergedPath("fuse"), O_RDWR));
+  const TempPath mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mount_opts =
+      absl::StrCat("fd=", fd1.get(), ",user_id=0,group_id=0,rootmode=40000");
+  const Cleanup mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, MNT_DETACH));
+
+  // The mount sends its FUSE_INIT request to the overlay descriptor.
+  alignas(fuse_in_header) char req_buf[FUSE_MIN_READ_BUFFER];
+  ASSERT_THAT(read(fd1.get(), req_buf, sizeof(req_buf)),
+              SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
+  EXPECT_EQ(reinterpret_cast<fuse_in_header*>(req_buf)->opcode, FUSE_INIT);
+
+  const FileDescriptor fd2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(MergedPath("fuse"), O_RDWR));
+  int fd1_num = fd1.get();
+  EXPECT_THAT(ioctl(fd2.get(), FUSE_DEV_IOC_CLONE, &fd1_num),
+              SyscallSucceeds());
 }
 
 // Regression test for https://github.com/gvisor/gvisor/issues/18122.

@@ -1020,12 +1020,27 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 			return nil, err
 		}
 	}
+	layerOpts := *opts
+	isSpecial := ftype == linux.S_IFIFO || ftype == linux.S_IFCHR || ftype == linux.S_IFBLK
+	if isSpecial {
+		// Have the layer filesystem open its FIFO or device as d, so that
+		// the open yields one file description that names d. If d's
+		// filesystem is itself a layer of an overlay, name that overlay's
+		// file instead.
+		layerOpts.SpecialFileVD = vfs.MakeVirtualDentry(opts.SpecialFileMountAndDentry(mnt, &d.vfsd))
+	}
 	layerFD, err := rp.VirtualFilesystem().OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
 		Root:  layerVD,
 		Start: layerVD,
-	}, opts)
+	}, &layerOpts)
 	if err != nil {
 		return nil, err
+	}
+	if isSpecial {
+		if layerFD.VirtualDentry() == layerOpts.SpecialFileVD {
+			return layerFD, nil
+		}
+		return d.newSpecialFileFD(ctx, layerOpts.SpecialFileVD, rp.Credentials(), layerFD)
 	}
 	if ftype != linux.S_IFREG {
 		return layerFD, nil

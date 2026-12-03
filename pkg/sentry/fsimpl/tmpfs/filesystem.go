@@ -543,9 +543,11 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		// Can't open symlinks without O_PATH, which is handled at the VFS layer.
 		return nil, linuxerr.ELOOP
 	case *namedPipe:
-		return impl.pipe.Open(ctx, rp.Mount(), &d.vfsd, opts.Flags, &d.inode.locks)
+		mnt, vfsd := opts.SpecialFileMountAndDentry(rp.Mount(), &d.vfsd)
+		return impl.pipe.Open(ctx, mnt, vfsd, opts.Flags, &d.inode.locks)
 	case *deviceFile:
-		return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, rp.Mount(), &d.vfsd, impl.kind, impl.major, impl.minor, opts)
+		mnt, vfsd := opts.SpecialFileMountAndDentry(rp.Mount(), &d.vfsd)
+		return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, mnt, vfsd, impl.kind, impl.major, impl.minor, opts)
 	case *socketFile:
 		return nil, linuxerr.ENXIO
 	default:

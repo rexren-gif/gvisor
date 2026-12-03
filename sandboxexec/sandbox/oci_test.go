@@ -16,11 +16,14 @@ package sandbox_test
 
 import (
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -209,5 +212,50 @@ func TestSpecMountMode(t *testing.T) {
 				t.Errorf("mount options = %v, want it to contain %q", opts, tc.wantOpt)
 			}
 		})
+	}
+}
+
+func TestSpecChmods(t *testing.T) {
+	mode := func(m uint32) *uint32 { return &m }
+	spec, err := sandbox.DebugSpec(
+		sandbox.WithChmods(sandbox.Chmod{Path: "var//", Mode: 0755}, sandbox.Chmod{Path: "/", Mode: 07777}),
+		sandbox.WithChmods(sandbox.Chmod{Path: "/var", Mode: 0}),
+	)
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	got, err := specutils.FileOps(spec, &config.Config{FileOpsAnnotation: config.FileOpsAnnotationEnabled})
+	if err != nil {
+		t.Fatalf("specutils.FileOps failed: %v", err)
+	}
+	want := []specutils.FileOp{
+		{Chmod: &specutils.Chmod{Path: "/var", Mode: mode(0755)}},
+		{Chmod: &specutils.Chmod{Path: "/", Mode: mode(07777)}},
+		{Chmod: &specutils.Chmod{Path: "/var", Mode: mode(0)}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("file operations = %+v, want %+v", got, want)
+	}
+
+	spec, err = sandbox.DebugSpec(sandbox.WithChmods())
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	if _, ok := spec.Annotations[specutils.AnnotationFileOps]; ok {
+		t.Errorf("spec without file operations has annotation %s", specutils.AnnotationFileOps)
+	}
+
+	for _, c := range []sandbox.Chmod{
+		{Mode: 0700},
+		{Path: "/a/..", Mode: 0700},
+		{Path: "/a\xff", Mode: 0700},
+		{Path: "/a\x00b", Mode: 0700},
+		{Path: "/" + strings.Repeat("a", 4095), Mode: 0700},
+		{Path: strings.Repeat("a", 4095), Mode: 0700},
+		{Path: "/a", Mode: 010000},
+	} {
+		if _, err := sandbox.DebugSpec(sandbox.WithChmods(c)); err == nil {
+			t.Errorf("DebugSpec(WithChmods(%+v)) succeeded, want error", c)
+		}
 	}
 }

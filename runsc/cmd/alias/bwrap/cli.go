@@ -19,12 +19,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -63,6 +66,7 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagChmod         = "chmod"
 	flagVersion       = "version"
 )
 
@@ -101,6 +105,7 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	chmod         string
 	version       bool
 }
 
@@ -148,6 +153,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.chmod, flagChmod, "", "Change the mode of PATH to OCTAL, at most 07777 (needs OCTAL PATH)")
 	f.BoolVar(&c.version, flagVersion, false, "Print the version and exit.")
 
 	// Override the default usage function to print the custom usage message.
@@ -253,6 +259,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagChmod:
+			i, err = cfg.parseChmod(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -301,7 +309,7 @@ func (c *bwrapConfig) parseBind(args []string, i int) (int, error) {
 	if err != nil {
 		return i, err
 	}
-	c.Mounts = append(c.Mounts, mnt)
+	c.addMounts(mnt)
 	return i + 3, nil
 }
 
@@ -313,7 +321,7 @@ func (c *bwrapConfig) parseRoBind(args []string, i int) (int, error) {
 	if err != nil {
 		return i, err
 	}
-	c.Mounts = append(c.Mounts, mnt)
+	c.addMounts(mnt)
 	return i + 3, nil
 }
 
@@ -326,7 +334,7 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 		return i, err
 	}
 	mnt.Mode = c.takePerms()
-	c.Mounts = append(c.Mounts, mnt)
+	c.addMounts(mnt)
 	return i + 2, nil
 }
 
@@ -337,7 +345,8 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 // in a sandbox filesystem that runsc cannot reach before the sandbox starts.
 // DEST already exists there if an earlier mount sits at or below it, so --dir
 // does nothing. If not, an empty tmpfs mounted at DEST stands in for the
-// directory.
+// directory, and an earlier --chmod at or below DEST is an error, unless a
+// default mount is at or below DEST.
 func (c *bwrapConfig) parseDir(args []string, i int) (int, error) {
 	if i+1 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagDir)
@@ -355,12 +364,27 @@ func (c *bwrapConfig) parseDir(args []string, i int) (int, error) {
 	if c.hasMountAtOrBelow(dst) {
 		return i + 2, nil
 	}
+	// DEST does not exist yet, unless a default mount is at or below it, so
+	// an earlier --chmod at or below DEST changes no file.
+	if len(c.Chmods) > 0 {
+		abs := filepath.Join("/", dst)
+		defaultExists := slices.ContainsFunc(defaultMounts(), func(m sandbox.Mount) bool {
+			return isAtOrBelow(m.Destination, abs)
+		})
+		if !defaultExists {
+			for _, ch := range c.Chmods {
+				if isAtOrBelow(ch.Path, abs) {
+					return i, fmt.Errorf("bwrap: Can't change the mode of %s: it does not exist before --%s %s", ch.Path, flagDir, abs)
+				}
+			}
+		}
+	}
 	mnt, err := c.newMount("", dst, sandbox.MountTypeTmpfs, false /* readOnly */)
 	if err != nil {
 		return i, err
 	}
 	mnt.Mode = perms
-	c.Mounts = append(c.Mounts, mnt)
+	c.addMounts(mnt)
 	return i + 2, nil
 }
 
@@ -451,16 +475,15 @@ func (c *bwrapConfig) parseProc(args []string, i int) (int, error) {
 	}
 
 	dst := filepath.Clean(args[i+1])
-	for _, m := range c.Mounts {
-		if m.Type == sandbox.MountTypeProc && m.Destination == dst {
-			return i + 2, nil
-		}
+	if m, ok := c.latestMountAt(dst, false /* includeDefaults */); ok && m.Type == sandbox.MountTypeProc {
+		c.hideChmods(dst)
+		return i + 2, nil
 	}
 	mnt, err := c.newMount("", dst, sandbox.MountTypeProc, false /* readOnly */)
 	if err != nil {
 		return i, err
 	}
-	c.Mounts = append(c.Mounts, mnt)
+	c.addMounts(mnt)
 
 	return i + 2, nil
 }
@@ -474,10 +497,9 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 	}
 
 	dst := filepath.Clean(args[i+1])
-	for _, m := range append(defaultMounts(), c.Mounts...) {
-		if m.Type == sandbox.MountTypeDevtmpfs && m.Destination == dst {
-			return i + 2, nil
-		}
+	if m, ok := c.latestMountAt(dst, true /* includeDefaults */); ok && m.Type == sandbox.MountTypeDevtmpfs {
+		c.hideChmods(dst)
+		return i + 2, nil
 	}
 	dev, err := c.newMount("", dst, sandbox.MountTypeDevtmpfs, false /* readOnly */)
 	if err != nil {
@@ -487,9 +509,40 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 	if err != nil {
 		return i, err
 	}
-	c.Mounts = append(c.Mounts, dev, pts)
+	c.addMounts(dev, pts)
 
 	return i + 2, nil
+}
+
+// parseChmod handles --chmod OCTAL PATH. PATH is made absolute and clean, so
+// an empty PATH is the root directory and a trailing "/" has no effect. The
+// sandbox changes the mode after all mounts (see sandbox.WithChmods). A later
+// mount at or above PATH hides the file, so addMounts removes the --chmod.
+func (c *bwrapConfig) parseChmod(args []string, i int) (int, error) {
+	if i+2 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagChmod)
+	}
+	mode, err := strconv.ParseUint(args[i+1], 8, 32)
+	if err != nil || mode > maxPerms {
+		return i, fmt.Errorf("bwrap: --%s needs an octal mode from 0 to %#o, not %q", flagChmod, maxPerms, args[i+1])
+	}
+	rawPath := args[i+2]
+	switch {
+	case len(rawPath) >= linux.PATH_MAX:
+		return i, fmt.Errorf("bwrap: --%s PATH is too long", flagChmod)
+	case !utf8.ValidString(rawPath):
+		return i, fmt.Errorf("bwrap: --%s PATH must be valid UTF-8", flagChmod)
+	case strings.ContainsRune(rawPath, 0):
+		return i, fmt.Errorf("bwrap: --%s PATH cannot contain a NUL byte", flagChmod)
+	case slices.Contains(strings.Split(rawPath, "/"), ".."):
+		return i, fmt.Errorf("bwrap: --%s PATH cannot have a \"..\" component: %q", flagChmod, rawPath)
+	}
+	p := filepath.Join("/", rawPath)
+	if len(p) >= linux.PATH_MAX {
+		return i, fmt.Errorf("bwrap: --%s PATH is too long", flagChmod)
+	}
+	c.Chmods = append(c.Chmods, sandbox.Chmod{Path: p, Mode: uint32(mode)})
+	return i + 3, nil
 }
 
 // TODO: b/518882196 - Support joining existing user namespaces.

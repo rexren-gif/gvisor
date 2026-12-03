@@ -27,11 +27,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -76,6 +78,7 @@ type Options struct {
 	rootReadonly bool
 	user         *specs.User
 	capabilities *specs.LinuxCapabilities
+	fileOps      []specutils.FileOp
 
 	// Namespaces and ID mappings.
 	namespaces            []specs.LinuxNamespace
@@ -181,6 +184,63 @@ func WithMount(mounts ...Mount) Option {
 func WithHostname(hostname string) Option {
 	return func(o *Options) {
 		o.hostname = hostname
+	}
+}
+
+// Chmod is a change to the mode of a file in the sandbox filesystem.
+type Chmod struct {
+	// Path is the file in the sandbox. A relative Path is resolved from the
+	// root directory "/". Path must be non-empty, valid UTF-8, shorter than
+	// PATH_MAX, contain no NUL byte, and have no ".." component. Trailing
+	// slashes are stripped. A symlink at Path is not followed.
+	Path string
+
+	// Mode holds the new permission bits, set-user-ID, set-group-ID and
+	// sticky bits, at most 07777, as for chmod(2).
+	Mode uint32
+}
+
+// WithChmods changes the mode of files in the sandbox filesystem, in order.
+// The sandbox applies the changes after all of its mounts and its working
+// directory, with the user of its init process and the capabilities that it
+// keeps after execve(2). The usual chmod(2) permission checks apply, so a
+// file that the user does not own needs CAP_FOWNER. The sandbox's seccomp
+// filter does not apply to them. A file under a writable bind mount changes
+// on the host. A missing file, a symlink, a file in a read-only filesystem,
+// or a file that does not have the new mode afterwards makes the sandbox
+// fail to start.
+func WithChmods(chmods ...Chmod) Option {
+	return func(o *Options) {
+		for _, c := range chmods {
+			switch {
+			case c.Path == "":
+				o.err = fmt.Errorf("chmod path cannot be empty")
+				return
+			case len(c.Path) >= linux.PATH_MAX:
+				o.err = fmt.Errorf("chmod path is too long")
+				return
+			case !utf8.ValidString(c.Path):
+				o.err = fmt.Errorf("chmod path %q must be valid UTF-8", c.Path)
+				return
+			case strings.ContainsRune(c.Path, 0):
+				o.err = fmt.Errorf("chmod path cannot contain a NUL byte")
+				return
+			case slices.Contains(strings.Split(c.Path, "/"), ".."):
+				o.err = fmt.Errorf("chmod path %q cannot have a \"..\" component", c.Path)
+				return
+			}
+			p := filepath.Join("/", c.Path)
+			if len(p) >= linux.PATH_MAX {
+				o.err = fmt.Errorf("chmod path is too long")
+				return
+			}
+			if c.Mode > 07777 {
+				o.err = fmt.Errorf("chmod mode %#o for %q cannot be above 07777", c.Mode, p)
+				return
+			}
+			mode := c.Mode
+			o.fileOps = append(o.fileOps, specutils.FileOp{Chmod: &specutils.Chmod{Path: p, Mode: &mode}})
+		}
 	}
 }
 
@@ -389,6 +449,7 @@ func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
 		RootReadonly: o.rootReadonly,
 		User:         o.user,
 		Capabilities: o.capabilities,
+		FileOps:      o.fileOps,
 
 		Namespaces:            o.namespaces,
 		SkipDefaultNamespaces: o.skipDefaultNamespaces,
@@ -417,6 +478,9 @@ func (o *Options) runscGlobalArgs() []string {
 		args = append(args, "--network=none")
 	case NetworkModeSandbox:
 		args = append(args, "--network=sandbox")
+	}
+	if len(o.fileOps) > 0 {
+		args = append(args, "--file-ops-annotation=enabled")
 	}
 	if o.debug {
 		args = append(args, "--debug")

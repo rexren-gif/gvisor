@@ -44,16 +44,28 @@ line unchanged.
 | `--bind` | `<SRC> <DEST>` | Bind mounts `SRC` to `DEST`. When `SRC` is the host root (`/`) and `DEST` is not, the mount also gets `rbind, rprivate, nosuid, nodev`. | — |
 | `--ro-bind` | `<SRC> <DEST>` | Read-only bind mounts `SRC` to `DEST`. Sets `spec.Root.Readonly = true` if `DEST` is `/`. | — |
 | `--tmpfs` | `<DEST>` | Mounts a fresh `tmpfs` filesystem at `DEST`. | — |
-| `--dir` | `<DEST>` | Creates a directory at `DEST`, like `bwrap`: an existing `DEST` is left as it is, and a missing one is created with its parents. Under a `--bind` the directory is created on the host and outlives the sandbox; under a `--ro-bind` a missing `DEST` fails with `Can't mkdir`. | Where no bind mount backs `DEST` (for example under a `--tmpfs`), the directory is a fresh `tmpfs` mount rather than a plain directory. |
+| `--dir` | `<DEST>` | Creates a directory at `DEST`: an existing `DEST` is left as it is, and a missing one is created with its parents. Under a `--bind` the directory is created on the host and outlives the sandbox; under a `--ro-bind` or a `--ro-overlay` a missing `DEST` fails with `Can't mkdir`. Under an `--overlay` a missing `DEST` is created in `RWSRC`, with copies of the parents that a layer supplies. | Where no bind mount or overlay backs `DEST` (for example under a `--tmpfs`), and for a missing `DEST` under a `--tmp-overlay`, the directory is a fresh `tmpfs` mount rather than a plain directory. Under an overlay, runsc looks for `DEST` in the layers on the host before the sandbox starts. A `DEST` through a symlink, a host mount point in a layer, or a whiteout in `RWSRC` fails with `Can't mkdir`. |
 | `--perms` | `<OCTAL>` | Sets the mode of the mount created by the next `--tmpfs` or `--dir`. Must come right before that flag, takes an octal value up to `07777`, and may appear once per action. | Without it, the mount keeps the `tmpfs` default of `01777`, where `bwrap` uses `0755`. `--file`, `--bind-data`, and `--ro-bind-data` are not supported yet. |
 | `--proc` | `<DEST>` | Mounts a new `procfs` filesystem at `DEST`. Repeating the same `DEST` on one command line is a no-op. | `/proc` is mounted in every sandbox whether or not you pass the flag. |
 | `--dev` | `<DEST>` | Mounts gVisor's `dev` filesystem at `DEST` and a new `devpts` at `DEST/pts`. Repeating the same `DEST` on one command line is a no-op. | The device nodes come from the Sentry, not from host bind mounts. `/dev` is mounted in every sandbox whether or not you pass the flag. |
+| `--overlay-src` | `<SRC>` | Adds the host directory `SRC` as the next layer of an overlay. Each `--overlay-src` goes on top of the ones before it. The layers go to the overlay option that follows, which must come directly after them. The layers and `RWSRC` must not be the same directory or contain one another. runsc does not write to `SRC`. | — |
+| `--tmp-overlay` | `<DEST>` | Mounts at `DEST` an overlay of one or more `--overlay-src` layers. Changes stay in the Sentry's memory and go away with the sandbox. The root of the overlay has mode `0755` and belongs to the sandbox user. | — |
+| `--ro-overlay` | `<DEST>` | Mounts at `DEST` a read-only overlay of two or more `--overlay-src` layers. Writes fail with `EROFS`. | — |
+| `--overlay` | `<RWSRC> <WORKDIR> <DEST>` | Mounts at `DEST` an overlay of one or more `--overlay-src` layers. Changes go to the host directory `RWSRC`: a deleted file becomes a `0:0` character device, and a directory that replaces a deleted or lower directory gets the `user.overlay.opaque` extended attribute. `RWSRC` must support `user.` extended attributes and `0:0` character devices. Whiteouts and new files belong to the host user of the sandbox user, and a copied-up file keeps the owner of the file in the layer. `WORKDIR` must not overlap `RWSRC`, and must not be a layer or contain one. | runsc does not use `WORKDIR` and writes nothing to it. At start, runsc creates and deletes a test directory in `RWSRC`. runsc also rejects an `RWSRC` inside a layer, so that changes cannot reach the layer. |
 
 <!-- mdformat on -->
 
 > **NOTE:** A mount whose `DEST` is `/` becomes the sandbox root filesystem.
 > Only its source and its read-only bit carry over, so the `rbind, rprivate,
 > nosuid, nodev` options above do not apply to `--bind / /`.
+
+> **NOTE:** The overlay options do not work at `/`, `/dev` or `/dev/pts`, or
+> with a mount at `/`, and `/.gvisor-overlay` (including paths under it) is
+> reserved when any overlay option is used. runsc prepares the layers in the
+> sandbox root filesystem, which must be the default `tmpfs`, and mounts its own
+> filesystems at `/dev` and `/dev/pts`. Mounts go in place in the order of the
+> length of their `DEST`, so a mount below an overlay's `DEST` stays visible
+> even if it comes before the overlay on the command line.
 
 > **NOTE:** `SRC` must exist on the host. A missing source aborts the run with
 > `Can't find source path` before the sandbox starts.

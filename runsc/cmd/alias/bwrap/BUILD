@@ -15,6 +15,7 @@ go_library(
         "//:__subpackages__",
     ],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/log",
         "//runsc/cmd/util",
         "//runsc/config",

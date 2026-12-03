@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"os"
@@ -34,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
@@ -75,25 +77,43 @@ type HostDir struct {
 	Perms uint32
 }
 
+// defaultFilePerms is the mode of a --file without --perms.
+const defaultFilePerms = 0666
+
+// File is a --file entry.
+type File struct {
+	// FD is the descriptor that holds the data.
+	FD int
+	// Dest is the sandbox path, absolute and clean.
+	Dest string
+	// Perms is the mode of a new file, from --perms or defaultFilePerms.
+	Perms uint32
+	// Hidden reports whether a later mount hides Dest. The sandbox does not
+	// create a hidden file, but runsc still reads its descriptor.
+	Hidden bool
+}
+
 // bwrapConfig represents the configuration for the bwrap sandbox.
 type bwrapConfig struct {
-	Mounts      []sandbox.Mount
-	HostDirs    []HostDir
-	CapOps      []*CapOp
-	UnshareNet  bool
-	Args        []string
-	Chdir       string
-	runscConfig *config.Config
-	Env         []string
-	UnsetEnv    []string
-	UID         int
-	GID         int
-	UnshareUser bool
-	Hostname    string
-	Argv0       string
-	AsPID1      bool
-	hasArgv0    bool
-	nextPerms   *uint32
+	Mounts         []sandbox.Mount
+	HostDirs       []HostDir
+	Files          []File
+	CapOps         []*CapOp
+	UnshareNet     bool
+	Args           []string
+	Chdir          string
+	runscConfig    *config.Config
+	Env            []string
+	UnsetEnv       []string
+	UID            int
+	GID            int
+	UnshareUser    bool
+	Hostname       string
+	Argv0          string
+	AsPID1         bool
+	hasArgv0       bool
+	nextPerms      *uint32
+	stderrConsumed bool
 
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
@@ -147,6 +167,101 @@ func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, rea
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// addMounts applies each mount in mnts to the --file entries declared so far
+// (see coverFiles), and appends it to the mount list.
+func (c *bwrapConfig) addMounts(mnts ...sandbox.Mount) error {
+	for _, m := range mnts {
+		if err := c.coverFiles(m); err != nil {
+			return err
+		}
+		c.Mounts = append(c.Mounts, m)
+	}
+	return nil
+}
+
+// coverFiles applies a mount m to the --file entries declared so far. A
+// regular file is not a directory, so m fails below a file, and also at a
+// file, unless m binds a host file that is not a directory. Binding a host
+// file above an earlier --file also fails, because that path is a directory.
+// m hides the files at or below its destination.
+func (c *bwrapConfig) coverFiles(m sandbox.Mount) error {
+	dst := filepath.Join("/", m.Destination)
+	if f, ok := c.fileAtOrAbove(dst); ok && (f.Dest != dst || !isFileBind(m)) {
+		return fmt.Errorf("bwrap: Can't mount on %s: --%s %s is not a directory", dst, flagFile, f.Dest)
+	}
+	if isFileBind(m) && c.hasFileBelow(dst) {
+		return fmt.Errorf("bwrap: Can't mount on %s: %v", dst, unix.EISDIR)
+	}
+	for i := range c.Files {
+		if _, ok := pathBelow(dst, c.Files[i].Dest); ok {
+			c.Files[i].Hidden = true
+		}
+	}
+	return nil
+}
+
+// latestMountAt returns the most recent mount whose destination is dst,
+// checking c.Mounts from last to first and optionally falling back to
+// defaultMounts.
+func (c *bwrapConfig) latestMountAt(dst string, includeDefaults bool) (sandbox.Mount, bool) {
+	for i := len(c.Mounts) - 1; i >= 0; i-- {
+		if c.Mounts[i].Destination == dst {
+			return c.Mounts[i], true
+		}
+	}
+	if includeDefaults {
+		for _, m := range defaultMounts() {
+			if m.Destination == dst {
+				return m, true
+			}
+		}
+	}
+	return sandbox.Mount{}, false
+}
+
+// isFileBind reports whether m binds a host file that is not a directory.
+func isFileBind(m sandbox.Mount) bool {
+	if m.Type != sandbox.MountTypeBind {
+		return false
+	}
+	info, err := os.Stat(m.Source)
+	return err == nil && !info.IsDir()
+}
+
+// fileAtOrAbove returns the visible --file entry declared so far whose path
+// is path or a parent of path. A relative path starts at "/".
+func (c *bwrapConfig) fileAtOrAbove(path string) (File, bool) {
+	path = filepath.Join("/", path)
+	for _, f := range c.Files {
+		if _, ok := pathBelow(f.Dest, path); ok && !f.Hidden {
+			return f, true
+		}
+	}
+	return File{}, false
+}
+
+// hasFileBelow reports whether a visible --file entry declared so far has its
+// path below path. A relative path starts at "/".
+func (c *bwrapConfig) hasFileBelow(path string) bool {
+	path = filepath.Join("/", path)
+	for _, f := range c.Files {
+		if rel, ok := pathBelow(path, f.Dest); ok && rel != "." && !f.Hidden {
+			return true
+		}
+	}
+	return false
+}
+
+// pathBelow reports whether path is parent or below parent, and returns path
+// relative to parent.
+func pathBelow(parent, path string) (string, bool) {
+	rel, err := filepath.Rel(parent, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
 }
 
 // getRootMount returns the root mount if it exists.
@@ -294,16 +409,29 @@ func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
 
 // prepareSandbox validates the sandbox options before creating host directories.
 func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
+	opts, dirUID, dirGID, err := c.sandboxOptions()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
+		return nil, err
+	}
+	return opts, nil
+}
+
+// sandboxOptions validates and builds sandbox options without touching the host
+// filesystem.
+func (c *bwrapConfig) sandboxOptions() ([]sandbox.Option, int, int, error) {
 	if c.UID != -1 && !c.UnshareUser {
-		return nil, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
+		return nil, -1, -1, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
 	}
 	if c.GID != -1 && !c.UnshareUser {
-		return nil, fmt.Errorf("bwrap: Specifying --gid requires --unshare-user")
+		return nil, -1, -1, fmt.Errorf("bwrap: Specifying --gid requires --unshare-user")
 	}
 
 	cwd, err := c.mapCWD()
 	if err != nil {
-		return nil, fmt.Errorf("failed to map current working directory: %v", err)
+		return nil, -1, -1, fmt.Errorf("failed to map current working directory: %v", err)
 	}
 
 	network := sandbox.NetworkModeHost
@@ -349,11 +477,11 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	if c.UnshareUser {
 		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
 		if err != nil {
-			return nil, err
+			return nil, -1, -1, err
 		}
 		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
 		if err != nil {
-			return nil, err
+			return nil, -1, -1, err
 		}
 		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
 		opts = append(opts, c.userNamespace(sudoUID, sudoGID)...)
@@ -365,7 +493,7 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	for _, capOp := range c.CapOps {
 		normCap, err := normalizeCap(capOp.Cap)
 		if err != nil {
-			return nil, err
+			return nil, -1, -1, err
 		}
 		switch capOp.Type {
 		case CapOpAdd:
@@ -376,10 +504,7 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	}
 	opts = append(opts, sandbox.WithCapabilities(caps))
 
-	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
-		return nil, err
-	}
-	return opts, nil
+	return opts, dirUID, dirGID, nil
 }
 
 // makeHostDirs applies every --dir that a bind mount backs, as bubblewrap's
@@ -460,18 +585,168 @@ func mkdir(path string, perms uint32, uid, gid int) error {
 	return unix.Chmod(path, perms|st.Mode&unix.S_ISGID)
 }
 
+// readFiles reads the data of each --file in command-line order, from the
+// current offset of its descriptor to the end, into a new memfd, and then
+// closes the descriptor (see consumeFD). A descriptor is consumed once, so a
+// second --file with the same descriptor fails with EBADF. It returns the
+// files that the sandbox must create, which leave out the hidden entries, and
+// a function that closes their memfds.
+func (c *bwrapConfig) readFiles() ([]sandbox.File, func(), error) {
+	var files []sandbox.File
+	closeFiles := func() {
+		for _, f := range files {
+			f.Data.Close()
+		}
+	}
+	fail := func(err error) ([]sandbox.File, func(), error) {
+		closeFiles()
+		return nil, nil, err
+	}
+	// Check every descriptor before the first memfd can take the number of
+	// one that is not open, and reject duplicates before reading any FD.
+	// A descriptor that runsc inherited has no FD_CLOEXEC flag, because it
+	// went through execve(2). runsc opens its own descriptors with
+	// FD_CLOEXEC, so they do not count as open here.
+	seen := make(map[int]bool, len(c.Files))
+	for _, f := range c.Files {
+		if name := runscFD(f.FD); name != "" {
+			return fail(fmt.Errorf("bwrap: Can't read data for file %s: runsc uses fd %d for --%s", f.Dest, f.FD, name))
+		}
+		if seen[f.FD] {
+			return fail(fmt.Errorf("bwrap: Can't read data for file %s: %v", f.Dest, unix.EBADF))
+		}
+		seen[f.FD] = true
+		flags, err := unix.FcntlInt(uintptr(f.FD), unix.F_GETFD, 0)
+		if err == nil && flags&unix.FD_CLOEXEC != 0 {
+			err = unix.EBADF
+		}
+		if err != nil {
+			return fail(fmt.Errorf("bwrap: Can't read data for file %s: %v", f.Dest, err))
+		}
+	}
+	for _, f := range c.Files {
+		data, err := consumeFD(f.FD, f.Hidden)
+		if err != nil {
+			return fail(fmt.Errorf("bwrap: Can't read data for file %s: %v", f.Dest, err))
+		}
+		if f.FD == 2 {
+			c.stderrConsumed = true
+		}
+		if f.Hidden {
+			continue
+		}
+		files = append(files, sandbox.File{Path: f.Dest, Mode: f.Perms, Data: data})
+	}
+	return files, closeFiles, nil
+}
+
+// runscFDFlags are the global runsc flags that give runsc a descriptor of its
+// own.
+var runscFDFlags = []string{"log-fd", "debug-log-fd", "panic-log-fd", "coverage-fd"}
+
+// runscFD returns the global runsc flag that gives runsc fd, or "".
+func runscFD(fd int) string {
+	if fd < 0 {
+		return ""
+	}
+	for _, name := range runscFDFlags {
+		if f := flag.Lookup(name); f != nil && f.Value.String() == strconv.Itoa(fd) {
+			return name
+		}
+	}
+	return ""
+}
+
+// consumeFD copies the data of descriptor fd, from its current offset to its
+// end, into a new memfd (or discards it when discard is true), and then closes
+// fd. Descriptors 0 and 1 get /dev/null instead; descriptor 2 is left open so
+// runsc can still report errors to stderr, and do() passes /dev/null as stderr
+// to the sandboxed command.
+func consumeFD(fd int, discard bool) (*os.File, error) {
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	src := os.NewFile(uintptr(dup), "")
+	defer src.Close()
+	var data *os.File
+	dst := io.Discard
+	if !discard {
+		memfd, err := unix.MemfdCreate("runsc-bwrap-file", unix.MFD_CLOEXEC)
+		if err != nil {
+			return nil, err
+		}
+		data = os.NewFile(uintptr(memfd), "")
+		dst = data
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		if data != nil {
+			data.Close()
+		}
+		var errno unix.Errno
+		if errors.As(err, &errno) {
+			return nil, errno
+		}
+		return nil, err
+	}
+	if fd != 2 {
+		if err := closeFD(fd); err != nil {
+			if data != nil {
+				data.Close()
+			}
+			return nil, err
+		}
+	}
+	return data, nil
+}
+
+// closeFD closes fd, or points it to /dev/null if it is a standard stream.
+func closeFD(fd int) error {
+	if fd > 2 {
+		return unix.Close(fd)
+	}
+	null, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(null)
+	for {
+		err = unix.Dup3(null, fd, 0)
+		if err != unix.EINTR {
+			return err
+		}
+	}
+}
+
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
-	opts, err := c.prepareSandbox()
+	// Validate sandbox options first, then read --file descriptors, then
+	// create host directories, so invalid flags never consume descriptors
+	// and bad descriptors leave the host filesystem unchanged.
+	opts, dirUID, dirGID, err := c.sandboxOptions()
 	if err != nil {
 		return util.Errorf("%v", err)
 	}
+	files, closeFiles, err := c.readFiles()
+	if err != nil {
+		return util.Errorf("%v", err)
+	}
+	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
+		closeFiles()
+		return util.Errorf("%v", err)
+	}
+	if len(files) > 0 {
+		opts = append(opts, sandbox.WithFiles(files...))
+	}
 	// Configure the sandbox to invoke the current runsc executable.
 	if err := os.Setenv(sandbox.RunscPathEnvVar, specutils.ExePath); err != nil {
+		closeFiles()
 		return util.Errorf("bwrap: %v", err)
 	}
 
 	sb, err := sandbox.New(ctx, opts...)
+	// The sandbox has read the files once it is created.
+	closeFiles()
 	if err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
@@ -481,8 +756,17 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 		}
 	}()
 
+	stderr := os.Stderr
+	if c.stderrConsumed {
+		null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+		if err != nil {
+			return util.Errorf("bwrap: %v", err)
+		}
+		defer null.Close()
+		stderr = null
+	}
 	execOpts := []sandbox.ExecOption{
-		sandbox.WithExecStdio(os.Stdin, os.Stdout, os.Stderr),
+		sandbox.WithExecStdio(os.Stdin, os.Stdout, stderr),
 		sandbox.WithExecSignalRelay(),
 	}
 	if c.AsPID1 {

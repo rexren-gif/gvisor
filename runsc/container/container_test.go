@@ -4294,6 +4294,281 @@ func TestExecSeccompFilters(t *testing.T) {
 	})
 }
 
+// TestExecUntraceableInit checks that an exec with UntraceableInit stops other
+// processes from accessing the init process of the container in ptrace attach
+// mode, while preserving read-mode access, traceability of non-init processes,
+// and state across checkpoint/restore.
+func TestExecUntraceableInit(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	allCaps := auth.TaskCapabilities{
+		PermittedCaps: auth.AllCapabilities,
+		EffectiveCaps: auth.AllCapabilities,
+		BoundingCaps:  auth.AllCapabilities,
+	}
+
+	startSleep := func(t *testing.T) (*Container, *config.Config, Args) {
+		t.Helper()
+		spec, conf := sleepSpecConf(t)
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		t.Cleanup(cleanup)
+		args := Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+		}
+		cont, err := New(conf, args)
+		if err != nil {
+			t.Fatalf("error creating container: %v", err)
+		}
+		t.Cleanup(func() { cont.Destroy() })
+		if err := cont.Start(conf); err != nil {
+			t.Fatalf("error starting container: %v", err)
+		}
+		return cont, conf, args
+	}
+
+	execOut := func(t *testing.T, cont *Container, conf *config.Config, args *controlapi.ExecArgs) (string, unix.WaitStatus, error) {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+		defer r.Close()
+		args.FilePayload = controlapi.NewFilePayload(map[int]*os.File{0: os.Stdin, 1: w, 2: w}, nil)
+		ws, err := cont.executeSync(conf, args)
+		w.Close()
+		out, rerr := io.ReadAll(r)
+		if rerr != nil {
+			t.Fatalf("read: %v", rerr)
+		}
+		return string(out), ws, err
+	}
+
+	openInitMem := func(t *testing.T, cont *Container, conf *config.Config) (string, unix.WaitStatus) {
+		t.Helper()
+		out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:     "/bin/sh",
+			Argv:         []string{"/bin/sh", "-c", "exec 3</proc/1/mem && echo opened"},
+			Capabilities: &allCaps,
+		})
+		if err != nil {
+			t.Fatalf("error executing /bin/sh: %v", err)
+		}
+		return out, ws
+	}
+
+	assertInitMemOpenable := func(t *testing.T, cont *Container, conf *config.Config, when string) {
+		t.Helper()
+		out, ws := openInitMem(t, cont, conf)
+		if !ws.Exited() || ws.ExitStatus() != 0 || !strings.Contains(out, "opened") {
+			t.Fatalf("%s: /proc/1/mem ws=%#x output=%q, want exit 0 and %q", when, uint32(ws), out, "opened")
+		}
+	}
+
+	assertInitMemDenied := func(t *testing.T, cont *Container, conf *config.Config, when string) {
+		t.Helper()
+		out, ws := openInitMem(t, cont, conf)
+		if !ws.Exited() || ws.ExitStatus() == 0 || strings.Contains(out, "opened") || !strings.Contains(out, "Permission denied") {
+			t.Errorf("%s: /proc/1/mem ws=%#x output=%q, want non-zero exit with Permission denied", when, uint32(ws), out)
+		}
+	}
+
+	ptraceInit := func(t *testing.T, cont *Container, conf *config.Config, req int) string {
+		t.Helper()
+		out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename: app,
+			Argv: []string{
+				app, "syscall", "--syscall=" + strconv.Itoa(unix.SYS_PTRACE),
+				strconv.Itoa(req), "1", "0", "0", "0", "0",
+			},
+			Capabilities: &allCaps,
+		})
+		if err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
+			t.Fatalf("ptrace(%d, 1): ws=%#x err=%v out=%q", req, uint32(ws), err, out)
+		}
+		return out
+	}
+
+	t.Run("StandaloneAndRestore", func(t *testing.T) {
+		cont, conf, args := startSleep(t)
+
+		assertInitMemOpenable(t, cont, conf, "before UntraceableInit")
+		if out := ptraceInit(t, cont, conf, unix.PTRACE_SEIZE); !strings.Contains(out, "success") {
+			t.Fatalf("before UntraceableInit: PTRACE_SEIZE output %q does not contain %q", out, "success")
+		}
+
+		// Failed execs with UntraceableInit must leave init traceable.
+		if _, err := cont.executeSync(conf, &controlapi.ExecArgs{
+			Filename:        "/nonexistent-binary",
+			Argv:            []string{"/nonexistent-binary"},
+			UntraceableInit: true,
+		}); err == nil || !strings.Contains(err.Error(), "no such file") {
+			t.Fatalf("exec of /nonexistent-binary = %v, want error containing %q", err, "no such file")
+		}
+		badOpcode := bpf.ToBytecode([]bpf.Instruction{bpf.RawInstruction(0xffff, 0, 0, 0)})
+		if _, err := cont.executeSync(conf, &controlapi.ExecArgs{
+			Filename:        "/bin/true",
+			Argv:            []string{"/bin/true"},
+			SeccompFilters:  [][]byte{badOpcode},
+			UntraceableInit: true,
+		}); err == nil || !strings.Contains(err.Error(), "invalid BPF program") {
+			t.Fatalf("exec with invalid seccomp filter = %v, want error containing %q", err, "invalid BPF program")
+		}
+		assertInitMemOpenable(t, cont, conf, "after failed UntraceableInit exec")
+
+		// The exec with UntraceableInit itself must see init as untraceable
+		// from its first instruction (DenyPtraceAttach runs before StartProcess).
+		out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:        "/bin/sh",
+			Argv:            []string{"/bin/sh", "-c", "exec 3</proc/1/mem && echo opened"},
+			Capabilities:    &allCaps,
+			UntraceableInit: true,
+		})
+		if err != nil {
+			t.Fatalf("exec with UntraceableInit failed: %v", err)
+		}
+		if !ws.Exited() || ws.ExitStatus() == 0 || strings.Contains(out, "opened") || !strings.Contains(out, "Permission denied") {
+			t.Errorf("same-exec /proc/1/mem with UntraceableInit: ws=%#x output=%q, want non-zero exit with Permission denied", uint32(ws), out)
+		}
+
+		assertInitMemDenied(t, cont, conf, "after UntraceableInit")
+		wantEPERM := fmt.Sprintf("failed: %v", unix.EPERM)
+		if out := ptraceInit(t, cont, conf, unix.PTRACE_ATTACH); !strings.Contains(out, wantEPERM) {
+			t.Errorf("after UntraceableInit: PTRACE_ATTACH output %q does not contain %q", out, wantEPERM)
+		}
+		if out := ptraceInit(t, cont, conf, unix.PTRACE_SEIZE); !strings.Contains(out, wantEPERM) {
+			t.Errorf("after UntraceableInit: PTRACE_SEIZE output %q does not contain %q", out, wantEPERM)
+		}
+
+		// Read-mode access checks on init (/proc/1/maps and /proc/1/exe invoke
+		// CanTrace with attach=false) stay allowed.
+		if out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:     "/bin/sh",
+			Argv:         []string{"/bin/sh", "-c", `cat /proc/1/maps && exe=$(readlink /proc/1/exe) && echo "EXE=$exe"`},
+			Capabilities: &allCaps,
+		}); err != nil || !ws.Exited() || ws.ExitStatus() != 0 || !strings.Contains(out, "r-xp") || !strings.Contains(out, "EXE=/") {
+			t.Errorf("read-mode /proc/1/maps and /proc/1/exe: ws=%#x err=%v out=%q", uint32(ws), err, out)
+		}
+
+		// Non-init processes remain traceable.
+		if out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:     "/bin/sh",
+			Argv:         []string{"/bin/sh", "-c", "/bin/sleep 30 </dev/null >/dev/null 2>&1 & p=$!; (exec 3</proc/$p/mem) && echo peer_opened; kill -9 $p 2>/dev/null; wait $p 2>/dev/null || true"},
+			Capabilities: &allCaps,
+		}); err != nil || !ws.Exited() || ws.ExitStatus() != 0 || !strings.Contains(out, "peer_opened") {
+			t.Errorf("non-init /proc/$p/mem: ws=%#x err=%v out=%q", uint32(ws), err, out)
+		}
+
+		// Checkpoint and restore must preserve noPtraceAttach on init.
+		dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-untraceable-init")
+		if err != nil {
+			t.Fatalf("os.MkdirTemp: %v", err)
+		}
+		defer os.RemoveAll(dir)
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+			t.Fatalf("checkpoint: %v", err)
+		}
+		cont.Destroy()
+
+		restoreArgs := args
+		restoreArgs.ID = testutil.RandomContainerID()
+		restored, err := New(conf, restoreArgs)
+		if err != nil {
+			t.Fatalf("creating restored container: %v", err)
+		}
+		defer restored.Destroy()
+		if err := restored.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		assertInitMemDenied(t, restored, conf, "after restore")
+		if out := ptraceInit(t, restored, conf, unix.PTRACE_SEIZE); !strings.Contains(out, wantEPERM) {
+			t.Errorf("after restore: PTRACE_SEIZE output %q does not contain %q", out, wantEPERM)
+		}
+	})
+
+	t.Run("WithSeccompFilters", func(t *testing.T) {
+		cont, conf, _ := startSleep(t)
+		assertInitMemOpenable(t, cont, conf, "before UntraceableInit")
+
+		filter := errnoSeccompFilter(unix.SYS_GETSID, unix.ENOSYS)
+		out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:        app,
+			Argv:            []string{app, "syscall", "--syscall=" + strconv.Itoa(unix.SYS_GETSID)},
+			SeccompFilters:  [][]byte{filter},
+			UntraceableInit: true,
+		})
+		if err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
+			t.Fatalf("exec with UntraceableInit+SeccompFilters: ws=%#x err=%v out=%q", uint32(ws), err, out)
+		}
+		wantDenied := fmt.Sprintf("failed: %v", unix.ENOSYS)
+		if !strings.Contains(out, wantDenied) {
+			t.Errorf("seccomp filter output %q does not contain %q", out, wantDenied)
+		}
+		assertInitMemDenied(t, cont, conf, "after UntraceableInit+SeccompFilters")
+	})
+
+	t.Run("NewPIDNamespace", func(t *testing.T) {
+		cont, conf, _ := startSleep(t)
+		assertInitMemOpenable(t, cont, conf, "before NewPIDNamespace+UntraceableInit")
+
+		// Even inside a child PID namespace, the inherited /proc mount still
+		// exposes container PID 1; UntraceableInit must block /proc/1/mem.
+		out, ws, err := execOut(t, cont, conf, &controlapi.ExecArgs{
+			Filename:        "/bin/sh",
+			Argv:            []string{"/bin/sh", "-c", "exec 3</proc/1/mem && echo opened"},
+			Capabilities:    &allCaps,
+			NewPIDNamespace: true,
+			UntraceableInit: true,
+		})
+		if err != nil {
+			t.Fatalf("exec with NewPIDNamespace+UntraceableInit failed: %v", err)
+		}
+		if !ws.Exited() || ws.ExitStatus() == 0 || strings.Contains(out, "opened") || !strings.Contains(out, "Permission denied") {
+			t.Errorf("NewPIDNamespace+UntraceableInit /proc/1/mem: ws=%#x output=%q, want non-zero exit with Permission denied", uint32(ws), out)
+		}
+		assertInitMemDenied(t, cont, conf, "after NewPIDNamespace+UntraceableInit")
+	})
+
+	t.Run("SharedPIDNamespaceRejected", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		rootDir, cleanupRoot, err := testutil.SetupRootDir()
+		if err != nil {
+			t.Fatalf("SetupRootDir: %v", err)
+		}
+		defer cleanupRoot()
+		conf.RootDir = rootDir
+
+		// Create a root/pause container and a subcontainer sharing its PID namespace.
+		specs, ids := createSpecs([]string{"/bin/sleep", "1000"}, []string{"/bin/sleep", "1000"})
+		// Omit specs.PIDNamespace on the subcontainer so it shares the root PID namespace.
+		specs[1].Linux = nil
+		containers, cleanup, err := startContainers(conf, specs, ids)
+		if err != nil {
+			t.Fatalf("startContainers: %v", err)
+		}
+		defer cleanup()
+
+		sub := containers[1]
+		if _, err := sub.executeSync(conf, &controlapi.ExecArgs{
+			Filename:        "/bin/true",
+			Argv:            []string{"/bin/true"},
+			UntraceableInit: true,
+		}); err == nil || !strings.Contains(err.Error(), "not PID 1 of its PID namespace") {
+			t.Errorf("UntraceableInit on shared-PIDNS subcontainer = %v, want error containing %q", err, "not PID 1 of its PID namespace")
+		}
+	})
+}
+
 func TestWaitOnExitedSandbox(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {

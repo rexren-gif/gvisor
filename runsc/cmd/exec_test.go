@@ -431,3 +431,113 @@ func TestExecSeccompFDCLI(t *testing.T) {
 		})
 	}
 }
+
+// TestExecUntraceableInitCLI checks that `runsc exec --untraceable-init` makes
+// the container init untraceable, including with --detach and --seccomp-fd, and
+// leaves init traceable if the exec fails.
+func TestExecUntraceableInitCLI(t *testing.T) {
+	allow := bpf.ToBytecode([]bpf.Instruction{bpf.Stmt(bpf.Ret|bpf.K, uint32(linux.SECCOMP_RET_ALLOW))})
+	badOpcode := bpf.ToBytecode([]bpf.Instruction{bpf.RawInstruction(0xffff, 0, 0, 0)})
+
+	for _, tc := range []struct {
+		name      string
+		flags     []string
+		program   []byte
+		wantFlags []string
+	}{
+		{
+			name:  "Standalone",
+			flags: []string{"--untraceable-init"},
+		},
+		{
+			name:  "Detach",
+			flags: []string{"--detach", "--untraceable-init"},
+		},
+		{
+			name:    "WithSeccompFD",
+			flags:   []string{"--untraceable-init", "--seccomp-fd=3"},
+			program: allow,
+			wantFlags: []string{
+				"NoNewPrivs:\t1\n",
+				"Seccomp:\t2\n",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			spec := testutil.NewSpecWithArgs("/bin/sleep", "10000")
+			_, bundle, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			id := testutil.RandomContainerID()
+			command := func(files []*os.File, args ...string) *exec.Cmd {
+				cmd := exec.Command(specutils.ExePath, append(conf.ToFlags(), args...)...)
+				cmd.ExtraFiles = files
+				return cmd
+			}
+			run := command(nil, "run", "--detach", "--bundle", bundle, id)
+			run.Stdout, run.Stderr = os.Stdout, os.Stderr
+			if err := run.Run(); err != nil {
+				t.Fatalf("runsc run: %v", err)
+			}
+			defer func() {
+				if out, err := command(nil, "delete", "--force", id).CombinedOutput(); err != nil {
+					t.Errorf("deleting container: %v\n%s", err, out)
+				}
+			}()
+			filterFile := func(program []byte) *os.File {
+				t.Helper()
+				f, err := os.CreateTemp(t.TempDir(), "filter")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { f.Close() })
+				if _, err := f.Write(program); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Seek(0, 0); err != nil {
+					t.Fatal(err)
+				}
+				return f
+			}
+			openInitMem := func() (string, error) {
+				out, err := command(nil, "exec", "--cap=CAP_SYS_PTRACE", id, "/bin/sh", "-c", "exec 3</proc/1/mem && echo opened").CombinedOutput()
+				return string(out), err
+			}
+
+			if out, err := openInitMem(); err != nil || !strings.Contains(out, "opened") {
+				t.Fatalf("before --untraceable-init: err=%v output=%q, want nil and %q", err, out, "opened")
+			}
+
+			// A failed exec with --untraceable-init must leave init traceable.
+			if tc.name == "Standalone" {
+				if out, err := command([]*os.File{filterFile(badOpcode)}, "exec", "--untraceable-init", "--seccomp-fd=3", id, "/bin/true").CombinedOutput(); err == nil || !strings.Contains(string(out), "invalid BPF program") {
+					t.Fatalf("invalid seccomp filter with --untraceable-init: err=%v output=%q, want error containing %q", err, out, "invalid BPF program")
+				}
+				if out, err := openInitMem(); err != nil || !strings.Contains(out, "opened") {
+					t.Fatalf("after failed --untraceable-init: err=%v output=%q, want nil and %q", err, out, "opened")
+				}
+			}
+
+			var files []*os.File
+			if tc.program != nil {
+				files = []*os.File{filterFile(tc.program)}
+			}
+			args := append(append([]string{"exec"}, tc.flags...), id, "/bin/cat", "/proc/self/status")
+			out, err := command(files, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("runsc %v: %v\n%s", args, err, out)
+			}
+			for _, want := range tc.wantFlags {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("runsc %v: output %q does not contain %q", args, out, want)
+				}
+			}
+			if out, err := openInitMem(); err == nil || strings.Contains(out, "opened") || !strings.Contains(out, "Permission denied") {
+				t.Errorf("after --untraceable-init: err=%v output=%q, want Permission denied", err, out)
+			}
+		})
+	}
+}

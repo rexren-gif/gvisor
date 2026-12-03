@@ -3314,3 +3314,19 @@ func TestRestoreHostFSAccess(t *testing.T) {
 		})
 	}
 }
+
+// TestExecuteAsyncRejectsUntraceableInit checks that ExecuteAsync and
+// ExecuteAsyncWithSeccomp reject UntraceableInit, so only
+// ExecuteAsyncWithUntraceableInit accepts it.
+func TestExecuteAsyncRejectsUntraceableInit(t *testing.T) {
+	var cm containerManager
+	var pid int32
+	args := &control.ExecArgs{}
+	args.UntraceableInit = true
+	if err := cm.ExecuteAsync(args, &pid); err == nil || !strings.Contains(err.Error(), "UntraceableInit") {
+		t.Errorf("ExecuteAsync() = %v, want error mentioning UntraceableInit", err)
+	}
+	if err := cm.ExecuteAsyncWithSeccomp(args, &pid); err == nil || !strings.Contains(err.Error(), "UntraceableInit") {
+		t.Errorf("ExecuteAsyncWithSeccomp() = %v, want error mentioning UntraceableInit", err)
+	}
+}

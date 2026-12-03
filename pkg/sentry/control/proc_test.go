@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -165,5 +166,19 @@ func TestCompileSeccompFilters(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecUntraceableInitRejected checks that Proc.Exec rejects
+// UntraceableInit, and that ExecAsync rejects it when ContainerInit is nil.
+func TestExecUntraceableInitRejected(t *testing.T) {
+	var proc Proc
+	var waitStatus uint32
+	args := ExecArgs{ExecArgs: controlapi.ExecArgs{UntraceableInit: true}}
+	if err := proc.Exec(&args, &waitStatus); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Errorf("Proc.Exec() = %v, want an error containing %q", err, "does not support")
+	}
+	if _, _, _, err := ExecAsync(&proc, &args); err == nil || !strings.Contains(err.Error(), "requires a container") {
+		t.Errorf("ExecAsync() = %v, want an error containing %q", err, "requires a container")
 	}
 }

@@ -2230,6 +2230,16 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	ctx := vfs.WithRoot(sctx, root)
 	defer args.MountNamespace.DecRef(ctx)
 
+	if args.UntraceableInit {
+		switch tg.PIDNamespace().IDOfThreadGroup(tg) {
+		case 0:
+			return 0, fmt.Errorf("container %q has stopped", args.ContainerID)
+		case 1:
+		default:
+			return 0, fmt.Errorf("container %q is not PID 1 of its PID namespace; UntraceableInit cannot protect it", args.ContainerID)
+		}
+	}
+
 	args.Envv, err = specutils.ResolveEnvs(args.Envv)
 	if err != nil {
 		return 0, fmt.Errorf("resolving env: %w", err)
@@ -2269,6 +2279,8 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		return 0, err
 	}
 	args.SeccompFilter = seccompFilter
+
+	args.ContainerInit = tg
 
 	// Start the process.
 	proc := control.Proc{Kernel: l.k}

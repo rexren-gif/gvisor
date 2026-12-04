@@ -17,11 +17,15 @@ package sandbox
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"unicode/utf8"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // defaultInitArgs is the placeholder init that keeps the sandbox alive for
@@ -59,6 +63,11 @@ type bundleConfig struct {
 	// Capabilities is the capability set of the init process. When nil, the
 	// runtime applies its own default.
 	Capabilities *specs.LinuxCapabilities
+
+	// FileOps are the operations that runsc applies to the container's
+	// filesystem, in order, after all mounts. newSpec stores them in the
+	// specutils.AnnotationFileOps annotation.
+	FileOps []specutils.FileOp
 
 	// Namespaces are appended to the namespace set.
 	Namespaces []specs.LinuxNamespace
@@ -171,9 +180,37 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 		user = *cfg.User
 	}
 
+	annotations := cfg.Annotations
+	if len(cfg.FileOps) > 0 {
+		if _, ok := annotations[specutils.AnnotationFileOps]; ok {
+			return nil, fmt.Errorf("annotation %s is set, and file operations are given too", specutils.AnnotationFileOps)
+		}
+		for _, op := range cfg.FileOps {
+			if (op.Dir != nil && !utf8.ValidString(op.Dir.Path)) ||
+				(op.Symlink != nil && (!utf8.ValidString(op.Symlink.Target) || !utf8.ValidString(op.Symlink.Path))) ||
+				(op.Chmod != nil && !utf8.ValidString(op.Chmod.Path)) ||
+				(op.File != nil && !utf8.ValidString(op.File.Path)) {
+				return nil, fmt.Errorf("file operation paths and targets must be valid UTF-8")
+			}
+		}
+		val, err := json.Marshal(cfg.FileOps)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode file operations: %w", err)
+		}
+		annotations = maps.Clone(annotations)
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[specutils.AnnotationFileOps] = string(val)
+		// Report a bad operation now rather than when runsc starts.
+		if _, err := specutils.FileOps(&specs.Spec{Annotations: annotations}, &config.Config{FileOpsAnnotation: config.FileOpsAnnotationEnabled}); err != nil {
+			return nil, err
+		}
+	}
+
 	spec := &specs.Spec{
 		Version:     "1.0.0",
-		Annotations: cfg.Annotations,
+		Annotations: annotations,
 		Root: &specs.Root{
 			Path:     rootPath,
 			Readonly: cfg.RootReadonly,
@@ -247,6 +284,13 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 	}
 
 	return spec, nil
+}
+
+// fileFD returns the descriptor number that the data of the i-th file has in
+// runsc and in the container's init process. Descriptors 0 to 2 are the
+// standard streams.
+func fileFD(i int) int32 {
+	return int32(3 + i)
 }
 
 // newBundle creates an OCI bundle on the fly with the given configuration and

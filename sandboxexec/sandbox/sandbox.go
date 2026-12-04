@@ -24,14 +24,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -76,6 +79,12 @@ type Options struct {
 	rootReadonly bool
 	user         *specs.User
 	capabilities *specs.LinuxCapabilities
+
+	// fileOps are the file operations that runsc applies, in order, after
+	// all mounts. files hold the data of the file operations in fileOps:
+	// runsc gets the data of files[i] as descriptor fileFD(i).
+	fileOps []specutils.FileOp
+	files   []File
 
 	// Namespaces and ID mappings.
 	namespaces            []specs.LinuxNamespace
@@ -182,6 +191,126 @@ func WithHostname(hostname string) Option {
 	return func(o *Options) {
 		o.hostname = hostname
 	}
+}
+
+// File is a regular file in the sandbox filesystem.
+type File struct {
+	// Path is where the file is in the sandbox. A relative Path is resolved
+	// from the root directory "/". Path must not have a ".." component.
+	Path string
+
+	// Mode is the permission bits of a new file, up to 07777. The umask does
+	// not apply. An existing file keeps its mode, except that truncation
+	// clears its set-user-ID bit, and its set-group-ID bit if it has group
+	// execute permission.
+	Mode uint32
+
+	// Data holds the content of the file. It must be a regular file open for
+	// reading. The sandbox reads all of it, from offset 0, while it starts.
+	// The caller keeps ownership of Data and can close it once New returns.
+	Data *os.File
+}
+
+// WithFiles adds regular files to the sandbox filesystem. The sandbox creates
+// them in the order provided, after all of its mounts and its working
+// directory, with the user of its init process and the capabilities that it
+// keeps after execve(2). The sandbox's seccomp filter does not apply to them.
+// Missing parent directories are created with mode 0755, without the group
+// bits if Mode grants no group access, and without the other bits if Mode
+// grants no other access. An existing regular file at Path is
+// truncated, and keeps its mode (see File.Mode) and owner. A symlink, a directory or any other
+// file at Path makes the sandbox fail to start. WithFiles cannot be used to
+// restore a checkpoint.
+func WithFiles(files ...File) Option {
+	return func(o *Options) {
+		for _, f := range files {
+			switch {
+			case f.Path == "" || f.Data == nil:
+				o.err = fmt.Errorf("file path %q and data cannot be empty", f.Path)
+				return
+			case len(f.Path) >= linux.PATH_MAX:
+				o.err = fmt.Errorf("file path is too long")
+				return
+			case !utf8.ValidString(f.Path):
+				o.err = fmt.Errorf("file path %q must be valid UTF-8", f.Path)
+				return
+			case strings.ContainsRune(f.Path, 0):
+				o.err = fmt.Errorf("file path cannot contain a NUL byte")
+				return
+			case slices.Contains(strings.Split(f.Path, "/"), ".."):
+				o.err = fmt.Errorf("file path cannot have a \"..\" component: %q", f.Path)
+				return
+			}
+			f.Path = filepath.Join("/", f.Path)
+			if len(f.Path) >= linux.PATH_MAX {
+				o.err = fmt.Errorf("file path is too long")
+				return
+			}
+			if f.Path == "/" {
+				o.err = fmt.Errorf("file path cannot be the root directory")
+				return
+			}
+			if f.Mode&^07777 != 0 {
+				o.err = fmt.Errorf("file mode %#o of %q has bits outside 07777", f.Mode, f.Path)
+				return
+			}
+			info, err := f.Data.Stat()
+			if err != nil {
+				o.err = fmt.Errorf("file data for %q: %w", f.Path, err)
+				return
+			}
+			if !info.Mode().IsRegular() {
+				o.err = fmt.Errorf("file data for %q is not a regular file", f.Path)
+				return
+			}
+			rawConn, err := f.Data.SyscallConn()
+			if err != nil {
+				o.err = fmt.Errorf("file data for %q: %w", f.Path, err)
+				return
+			}
+			var flags uintptr
+			var fcntlErr syscall.Errno
+			if err := rawConn.Control(func(fd uintptr) {
+				flags, _, fcntlErr = syscall.Syscall(syscall.SYS_FCNTL, fd, linux.F_GETFL, 0)
+			}); err != nil {
+				o.err = fmt.Errorf("file data for %q: %w", f.Path, err)
+				return
+			}
+			if fcntlErr != 0 {
+				o.err = fmt.Errorf("file data for %q: %w", f.Path, fcntlErr)
+				return
+			}
+			if flags&linux.O_PATH != 0 || flags&linux.O_ACCMODE == linux.O_WRONLY {
+				o.err = fmt.Errorf("file data for %q is not open for reading", f.Path)
+				return
+			}
+			if len(o.files) > math.MaxInt32-3 {
+				o.err = fmt.Errorf("too many files")
+				return
+			}
+			if dir := filepath.Dir(f.Path); dir != "/" {
+				dirMode := fileParentMode(f.Mode)
+				o.fileOps = append(o.fileOps, specutils.FileOp{Dir: &specutils.Dir{Path: dir, Mode: &dirMode}})
+			}
+			mode := f.Mode
+			o.fileOps = append(o.fileOps, specutils.FileOp{File: &specutils.File{FD: fileFD(len(o.files)), Path: f.Path, Mode: &mode}})
+			o.files = append(o.files, f)
+		}
+	}
+}
+
+// fileParentMode returns the mode of the missing parent directories of a file
+// with mode perms: 0755, without the group bits if perms grants no group
+// access, and without the other bits if perms grants no other access.
+func fileParentMode(perms uint32) uint32 {
+	mode := uint32(0755)
+	if perms&0070 == 0 {
+		mode &^= 0050
+	}
+	if perms&0007 == 0 {
+		mode &^= 0005
+	}
+	return mode
 }
 
 // WithSnapshot configures the sandbox to restore state from the given snapshot.
@@ -389,6 +518,7 @@ func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
 		RootReadonly: o.rootReadonly,
 		User:         o.user,
 		Capabilities: o.capabilities,
+		FileOps:      o.fileOps,
 
 		Namespaces:            o.namespaces,
 		SkipDefaultNamespaces: o.skipDefaultNamespaces,
@@ -417,6 +547,9 @@ func (o *Options) runscGlobalArgs() []string {
 		args = append(args, "--network=none")
 	case NetworkModeSandbox:
 		args = append(args, "--network=sandbox")
+	}
+	if len(o.fileOps) > 0 {
+		args = append(args, "--file-ops-annotation=enabled")
 	}
 	if o.debug {
 		args = append(args, "--debug")
@@ -578,6 +711,12 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 			isCheckpointRestore = true
 		}
 	}
+	if isCheckpointRestore && len(options.files) > 0 {
+		return nil, fmt.Errorf("files cannot be added to a sandbox that restores a checkpoint")
+	}
+	for i := range options.files {
+		runFlags = append(runFlags, fmt.Sprintf("--pass-fd=%d:%d", fileFD(i), fileFD(i)))
+	}
 	options.stateDir = stateDir
 	bundleDir, err = newBundle(options.toBundleConfig(annotations))
 	if err != nil {
@@ -609,6 +748,10 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		args = append(args, "--bundle", sb.bundleDir, "--detach", sb.id)
 	}
 	cmd := exec.CommandContext(ctx, sb.runscPath, args...)
+	// The child gets ExtraFiles[i] as descriptor fileFD(i).
+	for _, f := range options.files {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, f.Data)
+	}
 	// Capture runsc standard error output for diagnostic errors on launch failure.
 	var errFile *os.File
 	if f, err := os.CreateTemp("", "runsc-stderr-*"); err == nil {

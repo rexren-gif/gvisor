@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -37,7 +38,8 @@ const (
 	sudoGID = 4343
 )
 
-// permsPtr returns a pointer to perms, for sandbox.Mount.Mode.
+// permsPtr returns a pointer to perms, for sandbox.Mount.Mode and
+// specutils.Chmod.Mode.
 func permsPtr(perms uint32) *uint32 { return &perms }
 
 // wantIDMappings returns the mappings bwrap is expected to build for an
@@ -85,6 +87,7 @@ func TestSandboxOptions(t *testing.T) {
 		name        string
 		cfg         *bwrapConfig
 		wantSpec    specs.Spec
+		wantFileOps []specutils.FileOp
 		errContains string
 	}{
 		{
@@ -175,6 +178,32 @@ func TestSandboxOptions(t *testing.T) {
 			},
 			errContains: "--uid requires --unshare-user",
 		},
+		{
+			name: "Chmods",
+			cfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Chmods: []sandbox.Chmod{
+					{Path: "/var", Mode: 0755},
+					{Path: "/", Mode: 0},
+				},
+				Args: []string{"ls"},
+			},
+			wantFileOps: []specutils.FileOp{
+				{Chmod: &specutils.Chmod{Path: "/var", Mode: permsPtr(0755)}},
+				{Chmod: &specutils.Chmod{Path: "/", Mode: permsPtr(0)}},
+			},
+			wantSpec: specs.Spec{
+				Root:    &specs.Root{Path: "rootfs"},
+				Process: &specs.Process{Cwd: "/"},
+				Mounts: appendMounts(
+					[]specs.Mount{{Type: "tmpfs", Destination: "/"}},
+					defaultMounts,
+				),
+				Linux: &specs.Linux{},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -205,9 +234,17 @@ func TestSandboxOptions(t *testing.T) {
 				t.Errorf("Environment mismatch (-got +want):\n%s", diff)
 			}
 
+			ops, err := specutils.FileOps(got, &config.Config{FileOpsAnnotation: config.FileOpsAnnotationEnabled})
+			if err != nil {
+				t.Fatalf("specutils.FileOps failed: %v", err)
+			}
+			if diff := cmp.Diff(ops, tc.wantFileOps); diff != "" {
+				t.Errorf("FileOps mismatch (-got +want):\n%s", diff)
+			}
+
 			diff := cmp.Diff(got, &tc.wantSpec,
 				cmpopts.IgnoreFields(specs.Process{}, "Capabilities", "Env", "Args"),
-				cmpopts.IgnoreFields(specs.Spec{}, "Version"),
+				cmpopts.IgnoreFields(specs.Spec{}, "Version", "Annotations"),
 				cmpopts.SortSlices(func(a, b specs.LinuxNamespace) bool {
 					if a.Type != b.Type {
 						return a.Type < b.Type
@@ -990,6 +1027,257 @@ func TestParseFlags(t *testing.T) {
 			name:        "PermsWithoutOperation",
 			args:        []string{"--perms", "0700", "--ro-bind", "/", "/", "--", "bash"},
 			errContains: "--perms must be followed by",
+		}, {
+			name: "Chmod",
+			args: []string{"--chmod", "0700", "/t/x", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Chmods: []sandbox.Chmod{{Path: "/t/x", Mode: 0700}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// PATH is made absolute and clean, so a trailing "/" has no
+			// effect. OCTAL needs no leading zero.
+			name: "ChmodRelative",
+			args: []string{"--chmod", "7", "t//x/", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Chmods: []sandbox.Chmod{{Path: "/t/x", Mode: 07}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// An empty PATH is the root directory.
+			name: "ChmodEmptyPath",
+			args: []string{"--chmod", "07777", "", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Chmods: []sandbox.Chmod{{Path: "/", Mode: 07777}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// The entries keep the command-line order.
+			name: "ChmodOrder",
+			args: []string{"--chmod", "0700", "/b", "--chmod", "0755", "/a", "--chmod", "0711", "/b", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Chmods: []sandbox.Chmod{{Path: "/b", Mode: 0700}, {Path: "/a", Mode: 0755}, {Path: "/b", Mode: 0711}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name:        "ChmodModeTooLarge",
+			args:        []string{"--chmod", "017777", "/t", "bash"},
+			errContains: "--chmod needs an octal mode",
+		},
+		{
+			name:        "ChmodModeNotOctal",
+			args:        []string{"--chmod", "999", "/t", "bash"},
+			errContains: "--chmod needs an octal mode",
+		},
+		{
+			name:        "ChmodModeEmpty",
+			args:        []string{"--chmod", "", "/t", "bash"},
+			errContains: "--chmod needs an octal mode",
+		},
+		{
+			name:        "ChmodMissingPath",
+			args:        []string{"--chmod", "0700"},
+			errContains: "--chmod takes 2 arguments",
+		},
+		{
+			name:        "PermsBeforeChmod",
+			args:        []string{"--perms", "0700", "--chmod", "0700", "/t", "bash"},
+			errContains: "--perms must be followed by",
+		},
+		{
+			// A later mount at or above PATH hides the file that the --chmod changes.
+			name: "ChmodHiddenByMount",
+			args: []string{"--tmpfs", "/t", "--chmod", "0700", "/t/x", "--chmod", "0700", "/t", "--tmpfs", "/t", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/t"}, {Type: sandbox.MountTypeTmpfs, Destination: "/t"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A relative mount destination is resolved from "/" too.
+			name: "ChmodHiddenByRelativeMount",
+			args: []string{"--chmod", "0700", "/t/x", "--tmpfs", "t", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "t"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "ChmodNextToMount",
+			args: []string{"--chmod", "0700", "/a/x", "--tmpfs", "/a/b", "--tmpfs", "/a/xy", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/a/b"}, {Type: sandbox.MountTypeTmpfs, Destination: "/a/xy"}},
+				Chmods: []sandbox.Chmod{{Path: "/a/x", Mode: 0700}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A --dir that needs a tmpfs shows that PATH did not exist before it.
+			name:        "ChmodBeforeDir",
+			args:        []string{"--tmpfs", "/t", "--chmod", "0700", "/t/x", "--dir", "/t/x", "bash"},
+			errContains: "Can't change the mode of /t/x: it does not exist before --dir /t/x",
+		},
+		{
+			name:        "ChmodBelowDir",
+			args:        []string{"--tmpfs", "/t", "--chmod", "0700", "/t/x/y", "--dir", "t/x", "bash"},
+			errContains: "Can't change the mode of /t/x/y: it does not exist before --dir /t/x",
+		},
+		{
+			// A --dir at an existing directory is a no-op and keeps the --chmod.
+			name: "ChmodAfterDir",
+			args: []string{"--tmpfs", "/t", "--dir", "/t/x", "--chmod", "0700", "/t/x", "--dir", "/t/x", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/t"}, {Type: sandbox.MountTypeTmpfs, Destination: "/t/x"}},
+				Chmods: []sandbox.Chmod{{Path: "/t/x", Mode: 0700}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// /dev exists before --dir, so the --chmod is not an error. The
+			// tmpfs of --dir hides /dev, and the --chmod with it.
+			name: "ChmodBeforeDirAtDefaultMount",
+			args: []string{"--chmod", "0755", "/dev", "--dir", "/dev", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/dev"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A --dev at the default /dev mounts nothing new, but it hides
+			// the files below /dev that earlier flags change.
+			name: "ChmodHiddenByRepeatedDev",
+			args: []string{"--chmod", "0700", "/dev/shm", "--dev", "/dev", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// A repeated --proc mounts nothing new, but it hides the files
+			// below it that earlier flags change.
+			name: "ChmodHiddenByRepeatedProc",
+			args: []string{"--proc", "/p", "--chmod", "0700", "/p/x", "--proc", "/p", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeProc, Destination: "/p"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// runsc makes a --dir under a bind mount on the host before the
+			// sandbox starts, so the --chmod finds it.
+			name: "ChmodBeforeHostDir",
+			args: []string{"--bind", mntSrc, "/mnt", "--chmod", "0700", "/mnt/d", "--dir", "/mnt/d", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:      os.Environ(),
+				UID:      -1,
+				GID:      -1,
+				Mounts:   []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt"}},
+				HostDirs: []HostDir{{Dest: "/mnt/d", Path: filepath.Join(mntSrc, "d"), Perms: defaultDirPerms}},
+				Chmods:   []sandbox.Chmod{{Path: "/mnt/d", Mode: 0700}},
+				Args:     []string{"bash"},
+			},
+		},
+		{
+			name:        "ChmodInvalidUTF8Path",
+			args:        []string{"--chmod", "0700", "/a\xff", "bash"},
+			errContains: "valid UTF-8",
+		},
+		{
+			name:        "ChmodNULPath",
+			args:        []string{"--chmod", "0700", "/a\x00b", "bash"},
+			errContains: "NUL byte",
+		},
+		{
+			name:        "ChmodDotDotPath",
+			args:        []string{"--chmod", "0700", "/a/../b", "bash"},
+			errContains: `".." component`,
+		},
+		{
+			name:        "ChmodTooLongPath",
+			args:        []string{"--chmod", "0700", "/" + strings.Repeat("a", 4095), "bash"},
+			errContains: "too long",
+		},
+		{
+			// Mixing absolute and relative --dir paths treats the second --dir
+			// as a no-op and keeps the --chmod.
+			name: "ChmodAfterDirRelative",
+			args: []string{"--tmpfs", "/t", "--dir", "/t/x", "--chmod", "0700", "/t/x", "--dir", "t/x", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/t"}, {Type: sandbox.MountTypeTmpfs, Destination: "/t/x"}},
+				Chmods: []sandbox.Chmod{{Path: "/t/x", Mode: 0700}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// --dev /dev after --tmpfs /dev still mounts devtmpfs and hides chmods.
+			name: "DevAfterTmpfsAtDev",
+			args: []string{"--tmpfs", "/dev", "--chmod", "0700", "/dev/x", "--dev", "/dev", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeTmpfs, Destination: "/dev"},
+					{Type: sandbox.MountTypeDevtmpfs, Destination: "/dev"},
+					{Type: sandbox.MountTypeDevpts, Destination: "/dev/pts"},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// --proc /p after --tmpfs /p still mounts proc and hides chmods.
+			name: "ProcAfterTmpfsAtProc",
+			args: []string{"--proc", "/p", "--tmpfs", "/p", "--chmod", "0700", "/p/x", "--proc", "/p", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeProc, Destination: "/p"},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/p"},
+					{Type: sandbox.MountTypeProc, Destination: "/p"},
+				},
+				Args: []string{"bash"},
+			},
 		},
 	}
 

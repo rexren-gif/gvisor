@@ -1394,3 +1394,267 @@ func TestVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestChmod(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// hostUID and hostGID own the host files that the sandbox changes: the
+	// user that --unshare-user maps the sandbox user to.
+	hostUID, hostGID := os.Getuid(), os.Getgid()
+	if id, err := getEnvID("SUDO_UID", uint32(hostUID)); err == nil {
+		hostUID = int(id)
+	}
+	if id, err := getEnvID("SUDO_GID", uint32(hostGID)); err == nil {
+		hostGID = int(id)
+	}
+	// ownedFile makes a file with mode 0644 in hostDir that hostUID:hostGID
+	// owns, and gives hostDir to them too.
+	ownedFile := func(t *testing.T, hostDir, name string) {
+		p := filepath.Join(hostDir, name)
+		if err := os.WriteFile(p, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{p, hostDir} {
+			if err := os.Lchown(f, hostUID, hostGID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(p, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// hostDir is bind mounted at /mnt in the cases that need a host
+	// directory. Each case gets a fresh one with mode 0755.
+	const hostDir = "HOST_DIR"
+	// base is the start of most command lines.
+	base := []string{"--unshare-user", "--ro-bind", "/", "/"}
+	tests := []struct {
+		name string
+		// setup prepares hostDir before the run.
+		setup func(t *testing.T, hostDir string)
+		// bwrapArgs are the arguments, with hostDir standing in for the host
+		// directory.
+		bwrapArgs  []string
+		wantOutput string
+		// wantErr, if set, is text the failed run's stderr must contain.
+		wantErr string
+		// wantHostModes are the permission bits of files under hostDir
+		// afterwards. The key "." is hostDir itself.
+		wantHostModes map[string]os.FileMode
+	}{
+		{
+			name:       "InTmpfs",
+			bwrapArgs:  slices.Concat(base, []string{"--tmpfs", "/mnt", "--dir", "/mnt/x", "--chmod", "0700", "/mnt/x", "--", "stat", "-c", "%a", "/mnt/x"}),
+			wantOutput: "700",
+		},
+		{
+			name:       "TmpfsRoot",
+			bwrapArgs:  slices.Concat(base, []string{"--tmpfs", "/mnt", "--chmod", "1700", "/mnt", "--", "stat", "-c", "%a", "/mnt"}),
+			wantOutput: "1700",
+		},
+		{
+			name:          "InWritableBind",
+			setup:         func(t *testing.T, hostDir string) { ownedFile(t, hostDir, "f") },
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "4750", "/mnt/f", "--", "stat", "-c", "%a", "/mnt/f"}),
+			wantOutput:    "4750",
+			wantHostModes: map[string]os.FileMode{"f": 0750 | os.ModeSetuid},
+		},
+		{
+			name:          "WritableBindRoot",
+			setup:         func(t *testing.T, hostDir string) { ownedFile(t, hostDir, "f") },
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0711", "/mnt", "--", "stat", "-c", "%a", "/mnt"}),
+			wantOutput:    "711",
+			wantHostModes: map[string]os.FileMode{".": 0711},
+		},
+		{
+			name:          "InReadOnlyBind",
+			setup:         func(t *testing.T, hostDir string) { ownedFile(t, hostDir, "f") },
+			bwrapArgs:     slices.Concat(base, []string{"--ro-bind", hostDir, "/mnt", "--chmod", "0600", "/mnt/f", "--", "echo", "unreachable"}),
+			wantErr:       "read-only file system",
+			wantHostModes: map[string]os.FileMode{"f": 0644},
+		},
+		{
+			name:      "InReadOnlyRoot",
+			bwrapArgs: slices.Concat(base, []string{"--chmod", "0700", "/usr", "--", "echo", "unreachable"}),
+			wantErr:   "read-only file system",
+		},
+		{
+			name:      "Missing",
+			bwrapArgs: slices.Concat(base, []string{"--tmpfs", "/mnt", "--chmod", "0700", "/mnt/missing", "--", "echo", "unreachable"}),
+			wantErr:   "no such file or directory",
+		},
+		{
+			// The symlink is not followed, so its target keeps its mode.
+			name: "HostSymlink",
+			setup: func(t *testing.T, hostDir string) {
+				ownedFile(t, hostDir, "f")
+				if err := os.Symlink("f", filepath.Join(hostDir, "l")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0711", "/mnt/l", "--", "echo", "unreachable"}),
+			wantErr:       "is a symlink",
+			wantHostModes: map[string]os.FileMode{"f": 0644},
+		},
+		{
+			// A trailing slash has no effect: the symlink is still not
+			// followed.
+			name: "HostSymlinkTrailingSlash",
+			setup: func(t *testing.T, hostDir string) {
+				ownedFile(t, hostDir, "f")
+				if err := os.Symlink("f", filepath.Join(hostDir, "l")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0711", "/mnt/l/", "--", "echo", "unreachable"}),
+			wantErr:       "is a symlink",
+			wantHostModes: map[string]os.FileMode{"f": 0644},
+		},
+		{
+			name:      "BeforeDir",
+			bwrapArgs: slices.Concat(base, []string{"--tmpfs", "/mnt", "--chmod", "0700", "/mnt/x", "--dir", "/mnt/x", "--", "echo", "unreachable"}),
+			wantErr:   "does not exist before --dir",
+		},
+		{
+			// The later tmpfs hides the directory that the chmod changes.
+			name:       "HiddenByLaterMount",
+			bwrapArgs:  slices.Concat(base, []string{"--tmpfs", "/mnt", "--dir", "/mnt/x", "--chmod", "0700", "/mnt/x", "--perms", "0750", "--tmpfs", "/mnt/x", "--", "stat", "-c", "%a", "/mnt/x"}),
+			wantOutput: "750",
+		},
+		{
+			// The host refuses the change, because the user that the sandbox
+			// user maps to does not own the file there.
+			name: "HostFileNotOwned",
+			setup: func(t *testing.T, hostDir string) {
+				if os.Geteuid() != 0 || hostUID == 0 {
+					t.Skip("needs root with a non-root host user from SUDO_UID")
+				}
+				if err := os.WriteFile(filepath.Join(hostDir, "f"), nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chown(filepath.Join(hostDir, "f"), 0, 0); err != nil {
+					t.Fatal(err)
+				}
+			},
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0600", "/mnt/f", "--", "echo", "unreachable"}),
+			wantErr:       "the mode is 0644, not 0600",
+			wantHostModes: map[string]os.FileMode{"f": 0644},
+		},
+		{
+			// The host refuses to clear S_ISGID, so the file keeps a mode
+			// that the --chmod does not ask for.
+			name: "HostSetgidNotOwned",
+			setup: func(t *testing.T, hostDir string) {
+				if os.Geteuid() != 0 || hostUID == 0 {
+					t.Skip("needs root with a non-root host user from SUDO_UID")
+				}
+				p := filepath.Join(hostDir, "f")
+				if err := os.WriteFile(p, nil, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chown(p, 0, 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(p, 0755|os.ModeSetgid); err != nil {
+					t.Fatal(err)
+				}
+			},
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0755", "/mnt/f", "--", "echo", "unreachable"}),
+			wantErr:       "the mode is 02755, not 0755",
+			wantHostModes: map[string]os.FileMode{"f": 0755 | os.ModeSetgid},
+		},
+		{
+			// The later tmpfs drops the --chmod, so the host file that it
+			// hides keeps its mode.
+			name:          "HiddenInBind",
+			setup:         func(t *testing.T, hostDir string) { ownedFile(t, hostDir, "f") },
+			bwrapArgs:     slices.Concat(base, []string{"--bind", hostDir, "/mnt", "--chmod", "0600", "/mnt/f", "--tmpfs", "/mnt", "--", "true"}),
+			wantHostModes: map[string]os.FileMode{"f": 0644},
+		},
+		{
+			// The sandbox user owns the host file, so it can change its mode
+			// without capabilities.
+			name: "NonRootOwner",
+			setup: func(t *testing.T, hostDir string) {
+				if os.Geteuid() != 0 || hostUID == 0 {
+					t.Skip("needs root with a non-root host user from SUDO_UID")
+				}
+				ownedFile(t, hostDir, "f")
+			},
+			bwrapArgs:     []string{"--unshare-user", "--uid", "1000", "--gid", "1000", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--bind", hostDir, "/mnt", "--chmod", "0750", "/mnt/f", "--", "stat", "-c", "%a %u", "/mnt/f"},
+			wantOutput:    "750 1000",
+			wantHostModes: map[string]os.FileMode{"f": 0750},
+		},
+		{
+			name:      "NonRootNotOwner",
+			bwrapArgs: []string{"--unshare-user", "--uid", "1000", "--gid", "1000", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--tmpfs", "/mnt", "--chmod", "0700", "/mnt", "--", "echo", "unreachable"},
+			wantErr:   "operation not permitted",
+		},
+		{
+			name:      "BadMode",
+			bwrapArgs: slices.Concat(base, []string{"--chmod", "8", "/tmp", "--", "echo", "unreachable"}),
+			wantErr:   "--chmod needs an octal mode",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			runRootDir := newRunRootDir(t)
+			// Under sudo, the sandbox user that SUDO_UID maps to must be able
+			// to enter the directory, whatever the umask of the test.
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				tc.setup(t, dir)
+			}
+
+			args := []string{"--root", runRootDir, "bwrap"}
+			for _, arg := range tc.bwrapArgs {
+				if arg == hostDir {
+					arg = dir
+				}
+				args = append(args, arg)
+			}
+			cmd := exec.Command(specutils.ExePath, args...)
+
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := testutil.RunCmd(cmd)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("runsc bwrap succeeded, want failure with %q\nStdout: %s", tc.wantErr, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+
+			if got := strings.TrimSpace(stdout.String()); got != tc.wantOutput {
+				t.Errorf("output = %q, want %q", got, tc.wantOutput)
+			}
+
+			for name, want := range tc.wantHostModes {
+				p := filepath.Join(dir, name)
+				info, err := os.Lstat(p)
+				if err != nil {
+					t.Errorf("os.Lstat(%q) failed: %v", p, err)
+					continue
+				}
+				if got := info.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky); got != want {
+					t.Errorf("mode of %q = %v, want %v", p, got, want)
+				}
+			}
+		})
+	}
+}

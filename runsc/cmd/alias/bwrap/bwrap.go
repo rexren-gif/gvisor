@@ -25,6 +25,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -79,6 +80,7 @@ type HostDir struct {
 type bwrapConfig struct {
 	Mounts      []sandbox.Mount
 	HostDirs    []HostDir
+	Chmods      []sandbox.Chmod
 	CapOps      []*CapOp
 	UnshareNet  bool
 	Args        []string
@@ -147,6 +149,54 @@ func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, rea
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// addMounts appends mnts to the mount list, and removes the --chmod entries
+// that they hide.
+func (c *bwrapConfig) addMounts(mnts ...sandbox.Mount) {
+	for _, m := range mnts {
+		c.hideChmods(m.Destination)
+		c.Mounts = append(c.Mounts, m)
+	}
+}
+
+// hideChmods removes the --chmod entries declared so far whose path is dst
+// or below dst. A mount at dst hides the files that they change.
+func (c *bwrapConfig) hideChmods(dst string) {
+	dst = filepath.Join("/", dst)
+	c.Chmods = slices.DeleteFunc(c.Chmods, func(ch sandbox.Chmod) bool {
+		return isAtOrBelow(ch.Path, dst)
+	})
+	if len(c.Chmods) == 0 {
+		c.Chmods = nil
+	}
+}
+
+// latestMountAt returns the most recent mount whose destination is dst,
+// checking c.Mounts from last to first and optionally falling back to
+// defaultMounts.
+func (c *bwrapConfig) latestMountAt(dst string, includeDefaults bool) (sandbox.Mount, bool) {
+	dst = filepath.Join("/", dst)
+	for i := len(c.Mounts) - 1; i >= 0; i-- {
+		if filepath.Join("/", c.Mounts[i].Destination) == dst {
+			return c.Mounts[i], true
+		}
+	}
+	if includeDefaults {
+		for _, m := range defaultMounts() {
+			if filepath.Join("/", m.Destination) == dst {
+				return m, true
+			}
+		}
+	}
+	return sandbox.Mount{}, false
+}
+
+// isAtOrBelow reports whether path is parent or below parent. Both paths
+// must be absolute and clean.
+func isAtOrBelow(path, parent string) bool {
+	rel, err := filepath.Rel(parent, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 // getRootMount returns the root mount if it exists.
@@ -240,13 +290,12 @@ func (c *bwrapConfig) hostPath(path string) (bind sandbox.Mount, host string, ok
 // path because of the mounts declared so far: path is the root, a mount
 // point, or a parent of one.
 func (c *bwrapConfig) hasMountAtOrBelow(path string) bool {
-	path = filepath.Clean(path)
+	path = filepath.Join("/", path)
 	if path == "/" {
 		return true
 	}
 	for _, m := range c.Mounts {
-		rel, err := filepath.Rel(path, m.Destination)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		if isAtOrBelow(filepath.Join("/", m.Destination), path) {
 			return true
 		}
 	}
@@ -340,7 +389,7 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	}
 	mounts = append(mounts, defaultMounts()...)
 	mounts = append(mounts, c.Mounts...)
-	opts = append(opts, sandbox.WithMount(mounts...))
+	opts = append(opts, sandbox.WithMount(mounts...), sandbox.WithChmods(c.Chmods...))
 
 	var namespaces []specs.LinuxNamespace
 	// Leave ownership unchanged without a user namespace. Otherwise the mapped

@@ -27,11 +27,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -76,6 +78,7 @@ type Options struct {
 	rootReadonly bool
 	user         *specs.User
 	capabilities *specs.LinuxCapabilities
+	fileOps      []specutils.FileOp
 
 	// Namespaces and ID mappings.
 	namespaces            []specs.LinuxNamespace
@@ -181,6 +184,67 @@ func WithMount(mounts ...Mount) Option {
 func WithHostname(hostname string) Option {
 	return func(o *Options) {
 		o.hostname = hostname
+	}
+}
+
+// Symlink is a symbolic link in the sandbox filesystem.
+type Symlink struct {
+	// Target is the content of the symlink. It is stored as it is, so a
+	// relative Target is relative to the directory that holds Path.
+	Target string
+
+	// Path is where the symlink is in the sandbox. A relative Path is
+	// resolved from the root directory "/". Path must not have a ".."
+	// component.
+	Path string
+}
+
+// WithSymlinks adds symlinks to the sandbox filesystem. The sandbox creates
+// them in order, after all of its mounts and its working directory, with the
+// user of its init process and the capabilities that it keeps after
+// execve(2). The sandbox's seccomp filter does not apply to them. The
+// sandbox creates missing parent directories with mode 0700. It leaves a
+// symlink that already exists with the same target as it is. Any other file
+// at Path, including the working directory or one of its parents, makes the
+// sandbox fail to start.
+func WithSymlinks(links ...Symlink) Option {
+	return func(o *Options) {
+		for _, link := range links {
+			switch {
+			case link.Target == "" || link.Path == "":
+				o.err = fmt.Errorf("symlink target %q and path %q cannot be empty", link.Target, link.Path)
+				return
+			case len(link.Target) >= linux.PATH_MAX:
+				o.err = fmt.Errorf("symlink target is too long")
+				return
+			case len(link.Path) >= linux.PATH_MAX:
+				o.err = fmt.Errorf("symlink path is too long")
+				return
+			case !utf8.ValidString(link.Target) || !utf8.ValidString(link.Path):
+				o.err = fmt.Errorf("symlink target %q and path %q must be valid UTF-8", link.Target, link.Path)
+				return
+			case strings.ContainsRune(link.Target, 0) || strings.ContainsRune(link.Path, 0):
+				o.err = fmt.Errorf("symlink target and path cannot contain a NUL byte")
+				return
+			case slices.Contains(strings.Split(link.Path, "/"), ".."):
+				o.err = fmt.Errorf("symlink path cannot have a \"..\" component: %q", link.Path)
+				return
+			}
+			link.Path = filepath.Join("/", link.Path)
+			if len(link.Path) >= linux.PATH_MAX {
+				o.err = fmt.Errorf("symlink path is too long")
+				return
+			}
+			if link.Path == "/" {
+				o.err = fmt.Errorf("symlink path cannot be the root directory: %q", link.Path)
+				return
+			}
+			if dir := filepath.Dir(link.Path); dir != "/" {
+				mode := uint32(0700)
+				o.fileOps = append(o.fileOps, specutils.FileOp{Dir: &specutils.Dir{Path: dir, Mode: &mode}})
+			}
+			o.fileOps = append(o.fileOps, specutils.FileOp{Symlink: &specutils.Symlink{Target: link.Target, Path: link.Path}})
+		}
 	}
 }
 
@@ -389,6 +453,7 @@ func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
 		RootReadonly: o.rootReadonly,
 		User:         o.user,
 		Capabilities: o.capabilities,
+		FileOps:      o.fileOps,
 
 		Namespaces:            o.namespaces,
 		SkipDefaultNamespaces: o.skipDefaultNamespaces,
@@ -417,6 +482,9 @@ func (o *Options) runscGlobalArgs() []string {
 		args = append(args, "--network=none")
 	case NetworkModeSandbox:
 		args = append(args, "--network=sandbox")
+	}
+	if len(o.fileOps) > 0 {
+		args = append(args, "--file-ops-annotation=enabled")
 	}
 	if o.debug {
 		args = append(args, "--debug")

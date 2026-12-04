@@ -1437,6 +1437,51 @@ func TestContainerHostFSAccess(t *testing.T) {
 			mountConfs: []specutils.GoferMountConf{erofsConf, dirConf},
 			want:       filter.HostFSReadWrite,
 		},
+		{
+			name:     "layered overlay with read-only lower layers needs HostFSReadOnly",
+			directFS: true,
+			mutate: func(_ *config.Config, spec *specs.Spec) {
+				spec.Mounts = []specs.Mount{
+					{Destination: "/", Type: "tmpfs"},
+					{Destination: "/.layers/0", Type: "bind", Source: "/host/0", Options: []string{"ro"}},
+					{Destination: "/.layers/1", Type: "none", Source: "/host/1", Options: []string{"bind", "ro"}},
+					{
+						Destination: "/mnt",
+						Type:        "overlay",
+						Source:      "overlay",
+						Options: []string{
+							"ro",
+							specutils.OverlayLowerOption + "=/.layers/0",
+							specutils.OverlayLowerOption + "=/.layers/1",
+						},
+					},
+				}
+			},
+			mountConfs: []specutils.GoferMountConf{overlayDirConf, dirConf, dirConf},
+			want:       filter.HostFSReadOnly,
+		},
+		{
+			name:     "layered overlay with host upper layer needs HostFSReadWrite",
+			directFS: true,
+			mutate: func(_ *config.Config, spec *specs.Spec) {
+				spec.Mounts = []specs.Mount{
+					{Destination: "/", Type: "tmpfs"},
+					{Destination: "/.layers/0", Type: "bind", Source: "/host/0", Options: []string{"ro"}},
+					{Destination: "/.layers/upper", Type: "bind", Source: "/host/upper"},
+					{
+						Destination: "/mnt",
+						Type:        "overlay",
+						Source:      "overlay",
+						Options: []string{
+							specutils.OverlayLowerOption + "=/.layers/0",
+							specutils.OverlayUpperOption + "=/.layers/upper",
+						},
+					},
+				}
+			},
+			mountConfs: []specutils.GoferMountConf{overlayDirConf, dirConf, dirConf},
+			want:       filter.HostFSReadWrite,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testConfig()

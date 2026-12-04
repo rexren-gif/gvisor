@@ -16,6 +16,7 @@ package boot
 
 import (
 	"cmp"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
@@ -892,6 +894,262 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	return &overlayOpts, cu.Release(), nil
 }
 
+// configureLayeredOverlay mounts the layers of submount, which is an overlay
+// mount, and returns the options and the credentials to mount the overlay
+// with. All layers must be directories. Without an upper layer, a read-write
+// overlay gets a tmpfs upper layer, whose root has mode 0755 and belongs to
+// the user of the container's process. The overlay keeps its metadata in
+// "user.overlay." extended attributes, which unprivileged processes can set
+// on host files. A host upper layer must support these attributes. The
+// overlay modifies its upper layer with the returned credentials, using the
+// container process's filesystem UID/GID (falling back to a mapped host user
+// namespace ID when host upper ID mappings do not map it). "cleanup" must be
+// called after the options have been used to mount the overlay, to release
+// refs on the layers.
+func (c *containerMounter) configureLayeredOverlay(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials, submount *mountInfo) (*vfs.MountOptions, *auth.Credentials, func(), error) {
+	vfsObj := c.l.k.VFS()
+	cu := cleanup.Cleanup{}
+	defer cu.Clean()
+	// On failure, close the connections of the layers that are not mounted.
+	// getMountNameAndOptions releases the FD of each layer that it uses.
+	closeFDs := cleanup.Make(func() {
+		for _, layer := range submount.overlay.all() {
+			if layer.goferFD != nil && layer.goferFD.FD() >= 0 {
+				layer.goferFD.Close()
+			}
+		}
+	})
+	defer closeFDs.Clean()
+
+	// mountLayer mounts layer without attaching it to the mount tree.
+	mountLayer := func(layer *mountInfo, readOnly bool) (vfs.VirtualDentry, error) {
+		if err := c.checkDirectFSMountAllowed(conf, layer, readOnly /* overlaid */); err != nil {
+			return vfs.VirtualDentry{}, err
+		}
+		fsName, opts, err := getMountNameAndOptions(spec, conf, layer, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+		if err != nil {
+			return vfs.VirtualDentry{}, fmt.Errorf("layer %q: %w", layer.mount.Source, err)
+		}
+		opts.ReadOnly = opts.ReadOnly || readOnly
+		mnt, err := vfsObj.MountDisconnected(ctx, creds, "" /* source */, fsName, opts)
+		if err != nil {
+			return vfs.VirtualDentry{}, fmt.Errorf("mounting layer %q: %w", layer.mount.Source, err)
+		}
+		cu.Add(func() { mnt.DecRef(ctx) })
+		vd := vfs.MakeVirtualDentry(mnt, mnt.Root())
+		mode, err := c.getPathMode(ctx, creds, &vfs.PathOperation{Root: vd, Start: vd})
+		if err != nil {
+			return vfs.VirtualDentry{}, fmt.Errorf("layer %q: %w", layer.mount.Source, err)
+		}
+		if !mode.IsDir() {
+			return vfs.VirtualDentry{}, fmt.Errorf("layer %q: %w", layer.mount.Source, linuxerr.ENOTDIR)
+		}
+		if err := c.checkMountRootMode(conf, layer, mode, readOnly /* overlaid */); err != nil {
+			return vfs.VirtualDentry{}, err
+		}
+		return vd, nil
+	}
+
+	// The overlay wants the top lower layer first.
+	layers := submount.overlay
+	lowerRoots := make([]vfs.VirtualDentry, len(layers.lowers))
+	for i, layer := range layers.lowers {
+		vd, err := mountLayer(layer, true /* readOnly */)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		lowerRoots[len(lowerRoots)-1-i] = vd
+	}
+
+	_, rest, err := specutils.OverlayLayersOf(*submount.mount)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	opts := ParseMountOptions(rest)
+
+	ovlCreds := creds
+	var (
+		upperUID auth.KUID
+		upperGID auth.KGID
+		hasIDs   bool
+	)
+	if layers.upper != nil || !opts.ReadOnly {
+		var hostLinux *specs.Linux
+		if layers.upper != nil {
+			if conf.DirectFS && c.l.root.spec != nil {
+				hostLinux = c.l.root.spec.Linux
+			} else {
+				hostLinux = spec.Linux
+			}
+		}
+		upperUID, upperGID, hasIDs = overlayUpperIDs(spec, creds, hostLinux)
+		if hasIDs && (upperUID != creds.FilesystemKUID || upperGID != creds.FilesystemKGID) {
+			ovlCreds = creds.Fork()
+			ovlCreds.FilesystemKUID, ovlCreds.FilesystemKGID = upperUID, upperGID
+		}
+	}
+
+	var upperRoot vfs.VirtualDentry
+	switch {
+	case layers.upper != nil:
+		if upperRoot, err = mountLayer(layers.upper, false /* readOnly */); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := probeUpperLayer(ctx, vfsObj, ovlCreds, upperRoot); err != nil {
+			return nil, nil, nil, fmt.Errorf("upper layer %q: %w", layers.upper.mount.Source, err)
+		}
+	case !opts.ReadOnly:
+		upperOpts := &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				InternalMount: true,
+				InternalData: tmpfs.FilesystemOpts{
+					RootFileType:            linux.S_IFDIR,
+					DisableDefaultSizeLimit: true,
+					TarNanosecondTimestamps: conf.TarTimestampResolution == config.TarTimestampNanoseconds,
+				},
+			},
+		}
+		upper, err := vfsObj.MountDisconnected(ctx, creds, "" /* source */, tmpfs.Name, upperOpts)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("creating tmpfs upper layer: %w", err)
+		}
+		cu.Add(func() { upper.DecRef(ctx) })
+		upperRoot = vfs.MakeVirtualDentry(upper, upper.Root())
+		stat := linux.Statx{Mask: linux.STATX_MODE, Mode: linux.S_IFDIR | 0755}
+		if hasIDs {
+			stat.Mask |= linux.STATX_UID | linux.STATX_GID
+			stat.UID, stat.GID = uint32(upperUID), uint32(upperGID)
+		}
+		if err := vfsObj.SetStatAt(ctx, creds, &vfs.PathOperation{Root: upperRoot, Start: upperRoot}, &vfs.SetStatOptions{Stat: stat}); err != nil {
+			return nil, nil, nil, fmt.Errorf("setting owner and mode of tmpfs upper layer: %w", err)
+		}
+	}
+
+	opts.GetFilesystemOptions = vfs.GetFilesystemOptions{
+		InternalMount: true,
+		Data:          "userxattr",
+		InternalData: overlay.FilesystemOptions{
+			UpperRoot:  upperRoot,
+			LowerRoots: lowerRoots,
+		},
+	}
+	closeFDs.Release()
+	return opts, ovlCreds, cu.Release(), nil
+}
+
+// overlayOpaqueXattr is the extended attribute that marks an opaque directory
+// in the upper layer of an overlay mounted with the "userxattr" option.
+const overlayOpaqueXattr = "user.overlay.opaque"
+
+const maxProbeAttempts = 8
+
+// probeUpperLayer verifies that the overlay can persist its metadata in the
+// upper layer at upperRoot with creds: the overlayOpaqueXattr extended
+// attribute on a directory, and whiteouts. It creates a temporary directory
+// with a random name in upperRoot, probes through the resolved directory
+// dentry without following symlinks, and removes it.
+func probeUpperLayer(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, upperRoot vfs.VirtualDentry) error {
+	var (
+		name string
+		dir  *vfs.PathOperation
+	)
+	for range maxProbeAttempts {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return fmt.Errorf("generating probe directory name: %w", err)
+		}
+		name = ".gvisor.overlay.probe." + hex.EncodeToString(buf[:])
+		dir = &vfs.PathOperation{Root: upperRoot, Start: upperRoot, Path: fspath.Parse(name)}
+		err := vfsObj.MkdirAt(ctx, creds, dir, &vfs.MkdirOptions{Mode: 0700})
+		if err == nil {
+			break
+		}
+		if linuxerr.Equals(linuxerr.EEXIST, err) {
+			dir = nil
+			continue
+		}
+		return fmt.Errorf("creating a directory: %w", err)
+	}
+	if dir == nil {
+		return fmt.Errorf("creating a directory: %w", linuxerr.EEXIST)
+	}
+	defer func() {
+		if err := vfsObj.RmdirAt(ctx, creds, dir); err != nil {
+			log.Warningf("Deleting %q in the upper layer: %v", name, err)
+		}
+	}()
+	dirVD, err := vfsObj.GetDentryAt(ctx, creds, dir, &vfs.GetDentryOptions{CheckSearchable: true})
+	if err != nil {
+		return fmt.Errorf("looking up probe directory: %w", err)
+	}
+	defer dirVD.DecRef(ctx)
+	dirPop := &vfs.PathOperation{Root: dirVD, Start: dirVD}
+	if err := vfsObj.SetXattrAt(ctx, creds, dirPop, &vfs.SetXattrOptions{Name: overlayOpaqueXattr, Value: "y"}); err != nil {
+		return fmt.Errorf("setting the %q extended attribute: %w", overlayOpaqueXattr, err)
+	}
+	whiteout := &vfs.PathOperation{Root: dirVD, Start: dirVD, Path: fspath.Parse("whiteout")}
+	if err := overlay.CreateWhiteout(ctx, vfsObj, creds, whiteout); err != nil {
+		return fmt.Errorf("creating a whiteout: %w", err)
+	}
+	if err := vfsObj.UnlinkAt(ctx, creds, whiteout); err != nil {
+		return fmt.Errorf("deleting a whiteout: %w", err)
+	}
+	return nil
+}
+
+// idMapped reports whether id falls within one of the container ID mappings.
+func idMapped(mappings []specs.LinuxIDMapping, id uint32) bool {
+	for _, m := range mappings {
+		if id >= m.ContainerID && uint64(id-m.ContainerID) < uint64(m.Size) {
+			return true
+		}
+	}
+	return false
+}
+
+// fallbackMappedID returns 0 if 0 is mapped in mappings, otherwise the first
+// mapped container ID, or fallback if mappings contains no non-empty entry.
+func fallbackMappedID(mappings []specs.LinuxIDMapping, fallback uint32) uint32 {
+	if idMapped(mappings, 0) {
+		return 0
+	}
+	for _, m := range mappings {
+		if m.Size > 0 {
+			return m.ContainerID
+		}
+	}
+	return fallback
+}
+
+// overlayUpperIDs returns the KUID and KGID to use for an overlay's upper
+// layer. When hostLinux is non-nil and defines host user namespace ID
+// mappings, an unmapped UID or GID falls back to 0 (if mapped) or the first
+// mapped container ID so host-side chown operations do not fail with EINVAL.
+func overlayUpperIDs(spec *specs.Spec, creds *auth.Credentials, hostLinux *specs.Linux) (uid auth.KUID, gid auth.KGID, ok bool) {
+	if spec.Process != nil {
+		uid = creds.UserNamespace.MapToKUID(auth.UID(spec.Process.User.UID))
+		gid = creds.UserNamespace.MapToKGID(auth.GID(spec.Process.User.GID))
+		if !uid.Ok() || !gid.Ok() {
+			return auth.NoID, auth.NoID, false
+		}
+		ok = true
+	} else if hostLinux != nil && (len(hostLinux.UIDMappings) > 0 || len(hostLinux.GIDMappings) > 0) {
+		uid, gid = creds.FilesystemKUID, creds.FilesystemKGID
+		ok = true
+	} else {
+		return auth.NoID, auth.NoID, false
+	}
+	if hostLinux != nil {
+		if len(hostLinux.UIDMappings) > 0 && !idMapped(hostLinux.UIDMappings, uint32(uid)) {
+			uid = auth.KUID(fallbackMappedID(hostLinux.UIDMappings, uint32(creds.FilesystemKUID)))
+		}
+		if len(hostLinux.GIDMappings) > 0 && !idMapped(hostLinux.GIDMappings, uint32(gid)) {
+			gid = auth.KGID(fallbackMappedID(hostLinux.GIDMappings, uint32(creds.FilesystemKGID)))
+		}
+	}
+	return uid, gid, ok
+}
+
 func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, timeline *timing.Timeline) error {
 	mounts, err := c.prepareMounts(conf)
 	if err != nil {
@@ -961,7 +1219,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 		}
 	}
 
-	if err := c.mountTmp(ctx, spec, conf, creds, mns); err != nil {
+	if err := c.mountTmp(ctx, spec, conf, creds, mns, mounts); err != nil {
 		return fmt.Errorf(`mount submount "/tmp": %w`, err)
 	}
 	return nil
@@ -973,6 +1231,32 @@ type mountInfo struct {
 	hint           *sentryapi.MountHint
 	goferMountConf specutils.GoferMountConf
 	filestoreFD    *fd.FD
+
+	// overlay holds the layers of an overlay mount, or nil for any other
+	// mount.
+	overlay *overlayLayers
+
+	// locked is true if the sandbox must not unmount the mount, because the
+	// mount hides the layers of an overlay mount.
+	locked bool
+}
+
+// overlayLayers holds the mounts that make the layers of an overlay mount.
+type overlayLayers struct {
+	// lowers are the read-only layers, from the bottom layer to the top layer.
+	lowers []*mountInfo
+
+	// upper is the writable layer, or nil. When it is nil and the overlay is
+	// not read-only, a tmpfs is the writable layer.
+	upper *mountInfo
+}
+
+// all returns the lower layers and the upper layer, if any.
+func (o *overlayLayers) all() []*mountInfo {
+	if o.upper == nil {
+		return o.lowers
+	}
+	return append(slices.Clone(o.lowers), o.upper)
 }
 
 func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, error) {
@@ -1024,9 +1308,154 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 		return nil, err
 	}
 
+	mounts, err := groupOverlayLayers(mounts)
+	if err != nil {
+		return nil, err
+	}
 	sortMounts(mounts)
-
 	return mounts, nil
+}
+
+// isAtOrAbove reports whether the absolute path dir is p or one of its
+// parents.
+func isAtOrAbove(dir, p string) bool {
+	dir, p = path.Clean(dir), path.Clean(p)
+	return dir == p || dir == "/" || strings.HasPrefix(p, dir+"/")
+}
+
+// isReadOnlyHostMount reports whether a gofer bind mount with opts is mounted
+// read-only on the host. OptionsToFlags treats "rw" as clearing MS_RDONLY,
+// whereas "rro" forces MS_RDONLY during gofer mount setup.
+func isReadOnlyHostMount(opts []string) bool {
+	return specutils.OptionsToFlags(opts)&linux.MS_RDONLY != 0 || slices.Contains(opts, "rro")
+}
+
+// overlayLowerMountIndices returns the indices in mounts of read-only mounts
+// consumed as lower layers of a later overlay mount. It returns nil without
+// allocating when mounts contains no layered overlay mounts.
+func overlayLowerMountIndices(mounts []specs.Mount) map[int]bool {
+	var lowers map[int]bool
+	for i := range mounts {
+		if mounts[i].Type != overlay.Name {
+			continue
+		}
+		layers, _, err := specutils.OverlayLayersOf(mounts[i])
+		if err != nil || layers == nil {
+			continue
+		}
+		if lowers == nil {
+			lowers = make(map[int]bool, len(layers.Lowers))
+		}
+		for _, dst := range layers.Lowers {
+			for j := i - 1; j >= 0; j-- {
+				if path.Clean(mounts[j].Destination) == dst {
+					if isReadOnlyHostMount(mounts[j].Options) {
+						lowers[j] = true
+					}
+					break
+				}
+			}
+		}
+	}
+	return lowers
+}
+
+// groupOverlayLayers moves the mounts that are layers of an overlay mount
+// from mounts into the overlay mount. A layer is the mount before the overlay
+// mount whose destination is the one that the overlay mount names.
+// It must be a bind mount that the gofer serves as is, and only one overlay
+// mount can use it. The gofer mounts each layer at its destination in the
+// root filesystem, so an earlier tmpfs mount at "/" must hide it, and no
+// other mount can be at, above or below it. groupOverlayLayers locks each
+// tmpfs mount that hides a layer. The overlay mount and the tmpfs mounts that
+// hide its layers cannot have a mount hint.
+func groupOverlayLayers(mounts []mountInfo) ([]mountInfo, error) {
+	var isLayer []bool
+	for i := range mounts {
+		m := &mounts[i]
+		layers, _, err := specutils.OverlayLayersOf(*m.mount)
+		if err != nil {
+			return nil, err
+		}
+		if layers == nil {
+			continue
+		}
+		if m.hint != nil {
+			return nil, fmt.Errorf("overlay mount at %q cannot have a mount hint", m.mount.Destination)
+		}
+		if isLayer == nil {
+			isLayer = make([]bool, len(mounts))
+		}
+		find := func(dst string) (*mountInfo, error) {
+			for j := i - 1; j >= 0; j-- {
+				l := &mounts[j]
+				if path.Clean(l.mount.Destination) != dst {
+					continue
+				}
+				if isLayer[j] {
+					return nil, fmt.Errorf("overlay mount at %q: layer %q is a layer of another overlay mount", m.mount.Destination, dst)
+				}
+				if l.mount.Type != sentryapi.Bind || l.goferFD == nil || !l.goferMountConf.ShouldUseLisafs() || l.goferMountConf.ShouldUseOverlayfs() || l.hint != nil {
+					return nil, fmt.Errorf("overlay mount at %q: layer %q must be a bind mount without a mount hint or an overlay", m.mount.Destination, dst)
+				}
+				hidden := false
+				for k := range mounts {
+					o := mounts[k].mount
+					if k == j || !(isAtOrAbove(o.Destination, dst) || isAtOrAbove(dst, o.Destination)) {
+						continue
+					}
+					if path.Clean(o.Destination) != "/" || o.Type != tmpfs.Name {
+						return nil, fmt.Errorf("overlay mount at %q: mount at %q overlaps layer %q", m.mount.Destination, o.Destination, dst)
+					}
+					if k < j {
+						if mounts[k].hint != nil {
+							return nil, fmt.Errorf("overlay mount at %q: tmpfs mount at \"/\" that hides layer %q cannot have a mount hint", m.mount.Destination, dst)
+						}
+						hidden = true
+						mounts[k].locked = true
+					}
+				}
+				if !hidden {
+					return nil, fmt.Errorf("overlay mount at %q: no earlier tmpfs mount at \"/\" hides layer %q", m.mount.Destination, dst)
+				}
+				isLayer[j] = true
+				return l, nil
+			}
+			return nil, fmt.Errorf("overlay mount at %q: no earlier mount at layer %q", m.mount.Destination, dst)
+		}
+		m.overlay = &overlayLayers{
+			lowers: make([]*mountInfo, 0, len(layers.Lowers)),
+		}
+		for _, dst := range layers.Lowers {
+			l, err := find(dst)
+			if err != nil {
+				return nil, err
+			}
+			// The gofer must also keep the lower layers read-only.
+			if !isReadOnlyHostMount(l.mount.Options) {
+				return nil, fmt.Errorf("overlay mount at %q: lower layer %q is not read-only", m.mount.Destination, dst)
+			}
+			m.overlay.lowers = append(m.overlay.lowers, l)
+		}
+		if layers.Upper != "" {
+			if m.overlay.upper, err = find(layers.Upper); err != nil {
+				return nil, err
+			}
+			if specutils.IsReadonlyMount(m.overlay.upper.mount.Options) {
+				return nil, fmt.Errorf("overlay mount at %q: upper layer %q is read-only", m.mount.Destination, layers.Upper)
+			}
+		}
+	}
+	if isLayer == nil {
+		return mounts, nil
+	}
+	grouped := make([]mountInfo, 0, len(mounts))
+	for i := range mounts {
+		if !isLayer[i] {
+			grouped = append(grouped, mounts[i])
+		}
+	}
+	return grouped, nil
 }
 
 // sortMounts sorts mounts by cleaned destination length so that parents come
@@ -1108,9 +1537,26 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err := c.checkDirectFSMountAllowed(conf, submount, submount.goferMountConf.ShouldUseOverlayfs()); err != nil {
 		return nil, err
 	}
-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
-	if err != nil {
-		return nil, fmt.Errorf("mountOptions failed: %w", err)
+	var (
+		fsName string
+		opts   *vfs.MountOptions
+		err    error
+	)
+	// mountCreds are the credentials of the filesystem that is mounted.
+	mountCreds := creds
+	if submount.overlay != nil {
+		var cleanup func()
+		opts, mountCreds, cleanup, err = c.configureLayeredOverlay(ctx, spec, conf, creds, submount)
+		if err != nil {
+			return nil, fmt.Errorf("configuring overlay at %q: %w", submount.mount.Destination, err)
+		}
+		defer cleanup()
+		fsName = overlay.Name
+	} else {
+		fsName, opts, err = getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+		if err != nil {
+			return nil, fmt.Errorf("mountOptions failed: %w", err)
+		}
 	}
 	if len(fsName) == 0 {
 		// Filesystem is not supported (e.g. cgroup), just skip it.
@@ -1136,7 +1582,8 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 		Start: root,
 		Path:  fspath.Parse(mount.Destination),
 	}
-	mnt, err := c.l.k.VFS().MountDisconnected(ctx, creds, "", fsName, opts)
+	opts.Locked = opts.Locked || submount.locked
+	mnt, err := c.l.k.VFS().MountDisconnected(ctx, mountCreds, "", fsName, opts)
 	if err != nil {
 		return nil, fmt.Errorf("mounting %q (type:%s, dest: %q): %w, opts: %v",
 			mount.Source, mount.Type, mount.Destination, err, opts)
@@ -1392,11 +1839,10 @@ func createPrivateMemoryFile(file *os.File, resourceID checkpoint.ResourceID, ci
 //
 // Note that when there are submounts inside of '/tmp', directories for the
 // mount points must be present, making '/tmp' not empty anymore.
-func (c *containerMounter) mountTmp(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials, mns *vfs.MountNamespace) error {
-	for _, m := range c.mounts {
-		// m.Destination has been cleaned, so it's to use equality here.
-		if m.Destination == "/tmp" {
-			log.Debugf(`Explicit "/tmp" mount found, skipping internal tmpfs, mount: %+v`, m)
+func (c *containerMounter) mountTmp(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials, mns *vfs.MountNamespace, mounts []mountInfo) error {
+	for _, m := range mounts {
+		if path.Clean(m.mount.Destination) == "/tmp" {
+			log.Debugf(`Explicit "/tmp" mount found, skipping internal tmpfs, mount: %+v`, m.mount)
 			return nil
 		}
 	}
@@ -1969,6 +2415,12 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		key := checkpoint.ResourceID{ContainerName: c.containerName, Path: submount.mount.Destination}
 		if submount.goferFD != nil {
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
+		}
+		if submount.overlay != nil {
+			for _, layer := range submount.overlay.all() {
+				layerKey := checkpoint.ResourceID{ContainerName: c.containerName, Path: layer.mount.Destination}
+				restoreMnts.fdmap[layerKey] = layer.goferFD.Release()
+			}
 		}
 		if submount.filestoreFD != nil {
 			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)

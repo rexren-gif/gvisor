@@ -17,6 +17,8 @@
 package bwrap
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,13 +26,16 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
@@ -75,10 +80,19 @@ type HostDir struct {
 	Perms uint32
 }
 
+// Symlink is a --symlink in the root filesystem.
+type Symlink struct {
+	// Target is the content of the link.
+	Target string
+	// Dest is the clean absolute path of the link in the sandbox.
+	Dest string
+}
+
 // bwrapConfig represents the configuration for the bwrap sandbox.
 type bwrapConfig struct {
 	Mounts      []sandbox.Mount
 	HostDirs    []HostDir
+	Symlinks    []Symlink
 	CapOps      []*CapOp
 	UnshareNet  bool
 	Args        []string
@@ -138,7 +152,13 @@ func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, rea
 	if dst == "" {
 		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
-	dst = filepath.Clean(dst)
+	dst, err := c.resolveLinks(dst)
+	if err != nil {
+		return sandbox.Mount{}, err
+	}
+	if s, ok := c.symlinkAtOrBelow(filepath.Join("/", dst)); ok {
+		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't mount on %s: runsc does not support a mount at or above --%s %s", filepath.Join("/", dst), flagSymlink, s.Dest)
+	}
 	if mountType != sandbox.MountTypeBind {
 		return sandbox.Mount{Type: mountType, Destination: dst}, nil
 	}
@@ -152,6 +172,66 @@ func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, rea
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// atOrBelow reports whether path is dir or below dir. Both paths are clean
+// and absolute.
+func atOrBelow(path, dir string) bool {
+	return dir == "/" || path == dir || strings.HasPrefix(path, dir+"/")
+}
+
+// resolveLinks returns the sandbox path that path names once the kernel follows
+// the --symlink links on the way, so that mounts and --dir apply to the real
+// directory. As the kernel does, it follows a link before it applies a later
+// "..", and it does not follow a link in the last component. It returns
+// filepath.Clean(path) if path goes through no link.
+func (c *bwrapConfig) resolveLinks(path string) (string, error) {
+	resolved, rest, followed := "/", strings.Split(path, "/"), 0
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, name)
+		var target string
+		var isLink bool
+		for _, s := range c.Symlinks {
+			if s.Dest == next {
+				target, isLink = s.Target, true
+				break
+			}
+		}
+		if !isLink || len(rest) == 0 {
+			resolved = next
+			continue
+		}
+		if followed++; followed > linux.MaxSymlinkTraversals {
+			return "", fmt.Errorf("bwrap: Can't resolve %s: %v", path, unix.ELOOP)
+		}
+		if filepath.IsAbs(target) {
+			resolved = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	if followed == 0 {
+		return filepath.Clean(path), nil
+	}
+	return resolved, nil
+}
+
+// symlinkAtOrBelow returns a --symlink at or below path.
+func (c *bwrapConfig) symlinkAtOrBelow(path string) (Symlink, bool) {
+	for _, s := range c.Symlinks {
+		if atOrBelow(s.Dest, path) {
+			return s, true
+		}
+	}
+	return Symlink{}, false
 }
 
 // getRootMount returns the root mount if it exists.
@@ -258,19 +338,26 @@ func (c *bwrapConfig) hasMountAtOrBelow(path string) bool {
 	return false
 }
 
+// sandboxUser returns the UID and GID of the command in the sandbox.
+func (c *bwrapConfig) sandboxUser() (int, int) {
+	if !c.UnshareUser {
+		return 0, 0
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	if c.UID != -1 {
+		uid = c.UID
+	}
+	if c.GID != -1 {
+		gid = c.GID
+	}
+	return uid, gid
+}
+
 // userNamespace returns the namespace and the user options implied by
 // --unshare-user, --uid and --gid.
 func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
 	hostUID := os.Getuid()
-	targetUID := hostUID
-	if c.UID != -1 {
-		targetUID = c.UID
-	}
-	hostGID := os.Getgid()
-	targetGID := hostGID
-	if c.GID != -1 {
-		targetGID = c.GID
-	}
+	targetUID, targetGID := c.sandboxUser()
 
 	uidMappings := []specs.LinuxIDMapping{
 		{ContainerID: uint32(targetUID), HostID: sudoUID, Size: 1},
@@ -340,7 +427,7 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	var mounts []sandbox.Mount
 	if rootMount, ok := c.getRootMount(); ok {
 		opts = append(opts, sandbox.WithRootfs(rootMount.Source, rootMount.ReadOnly))
-	} else {
+	} else if len(c.Symlinks) == 0 {
 		mounts = append(mounts, sandbox.Mount{Destination: "/", Type: sandbox.MountTypeTmpfs})
 	}
 	mounts = append(mounts, defaultMounts()...)
@@ -381,10 +468,55 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	}
 	opts = append(opts, sandbox.WithCapabilities(caps))
 
+	if len(c.Symlinks) > 0 {
+		// The links belong to the sandbox user, as in bubblewrap.
+		data, err := c.symlinkTar(c.sandboxUser())
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, sandbox.WithRootfsUpperTar(data))
+	}
+
 	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
 		return nil, err
 	}
 	return opts, nil
+}
+
+// symlinkTar returns a tar archive that holds every --symlink and its missing
+// parent directories, in the format of "runsc tar rootfs-upper", which needs
+// an entry for the root. The overlay takes the attributes of the root from
+// the lower layer, so those of this entry do not matter. uid:gid owns the
+// links and the parents. The parents get mode 0755, as runsc gives the
+// missing parents of a mount point.
+func (c *bwrapConfig) symlinkTar(uid, gid int) ([]byte, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	// The tar format keeps whole seconds.
+	now := time.Now().Truncate(time.Second)
+	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "./", Mode: 0755, ModTime: now}); err != nil {
+		return nil, err
+	}
+	dirs := map[string]bool{}
+	for _, s := range c.Symlinks {
+		var parents []string
+		for d := path.Dir(s.Dest); d != "/" && !dirs[d]; d = path.Dir(d) {
+			parents = append(parents, d)
+			dirs[d] = true
+		}
+		for j := len(parents) - 1; j >= 0; j-- {
+			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "." + parents[j] + "/", Mode: 0755, Uid: uid, Gid: gid, ModTime: now}); err != nil {
+				return nil, err
+			}
+		}
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "." + s.Dest, Linkname: s.Target, Mode: 0777, Uid: uid, Gid: gid, ModTime: now}); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // makeHostDirs applies every --dir that a bind mount backs, as bubblewrap's

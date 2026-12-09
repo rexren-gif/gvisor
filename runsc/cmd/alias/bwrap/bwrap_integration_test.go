@@ -362,6 +362,62 @@ func TestBindTry(t *testing.T) {
 	}
 }
 
+// TestSymlink checks --symlink links in the root filesystem.
+func TestSymlink(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// The root has no bind mount, so bind the host directories that a
+	// shell needs.
+	var base []string
+	for _, dir := range []string{"/usr", "/bin", "/lib", "/lib64"} {
+		if _, err := os.Stat(dir); err == nil {
+			base = append(base, "--ro-bind", dir, dir)
+		}
+	}
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			// Missing parents get mode 0755, and the root stays writable.
+			name: "Links",
+			args: []string{"--symlink", "../run", "/var/run", "--symlink", "x", "/a/b/l", "--", "/bin/sh", "-c", "readlink /var/run /a/b/l; stat -c %a /a /a/b; echo hi > /f && cat /f"},
+			want: "../run\nx\n755\n755\nhi\n",
+		},
+		{
+			name: "MountThroughLink",
+			args: []string{"--symlink", "../run", "/var/run", "--tmpfs", "/run", "--tmpfs", "/var/run/t", "--", "/bin/sh", "-c", "test -d /run/t && echo ok"},
+			want: "ok\n",
+		},
+		{
+			// A non-root user with no capabilities can still write to the
+			// root, as with the tmpfs root.
+			name: "SandboxUserOwnsLinks",
+			args: []string{"--unshare-user", "--uid", "1234", "--gid", "1234", "--cap-drop", "ALL", "--symlink", "x", "/a/l", "--", "/bin/sh", "-c", "stat -c %u:%g /a /a/l; touch /f && echo root_writable"},
+			want: "1234:1234\n1234:1234\nroot_writable\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--root", newRunRootDir(t), "bwrap"}, base...)
+			cmd := exec.Command(specutils.ExePath, append(args, tc.args...)...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestUserAndGroup(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)

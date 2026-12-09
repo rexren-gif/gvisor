@@ -897,6 +897,137 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			// A relative DEST is under the root, and a repeated link is a no-op.
+			name: "Symlink",
+			args: []string{"--symlink", "usr/bin", "/bin", "--symlink", "x", "a/l", "--symlink", "usr/bin", "/bin", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:      os.Environ(),
+				UID:      -1,
+				GID:      -1,
+				Symlinks: []Symlink{{Target: "usr/bin", Dest: "/bin"}, {Target: "x", Dest: "/a/l"}},
+				Args:     []string{"bash"},
+			},
+		},
+		{
+			// Mounts and --dir below a link apply to the link's target, so
+			// their order and the mount that backs a --dir are those of the
+			// target. Repeating the link after that is still a no-op.
+			name: "MountsThroughSymlink",
+			args: []string{"--bind", mntSrc, "/m", "--symlink", "/m", "/l", "--symlink", "../usr/share", "/s/link", "--tmpfs", "/usr/share", "--tmpfs", "/s/link/secret", "--dir", "/l/new", "--symlink", "/m", "/l", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/m"},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/usr/share"},
+					{Type: sandbox.MountTypeTmpfs, Destination: "/usr/share/secret"},
+				},
+				HostDirs: []HostDir{{Dest: "/m/new", Path: mntSrc + "/new", Perms: 0755}},
+				Symlinks: []Symlink{{Target: "/m", Dest: "/l"}, {Target: "../usr/share", Dest: "/s/link"}},
+				Args:     []string{"bash"},
+			},
+		},
+		{
+			// As the kernel does, ".." after a link in a target goes to the
+			// parent of that link's target, and a repeated --proc through a
+			// link is still a repeat.
+			name: "SymlinkTargetDotDot",
+			args: []string{"--symlink", "/usr/lib", "/l", "--symlink", "/l/../share", "/s", "--tmpfs", "/s/foo", "--proc", "/l/proc", "--proc", "/usr/lib/proc", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeTmpfs, Destination: "/usr/share/foo"},
+					{Type: sandbox.MountTypeProc, Destination: "/usr/lib/proc"},
+				},
+				Symlinks: []Symlink{{Target: "/usr/lib", Dest: "/l"}, {Target: "/l/../share", Dest: "/s"}},
+				Args:     []string{"bash"},
+			},
+		},
+		{
+			name:        "SymlinkLoop",
+			args:        []string{"--symlink", "/b", "/a", "--symlink", "/a", "/b", "--tmpfs", "/a/x", "bash"},
+			errContains: "Can't resolve /a/x: too many levels of symbolic links",
+		},
+		{
+			name:        "SymlinkAboveMount",
+			args:        []string{"--tmpfs", "/a/b", "--symlink", "x", "/a", "bash"},
+			errContains: "Can't make symlink at /a: runsc does not support a link at, above or below the mount on /a/b",
+		},
+		{
+			name:        "MountAboveSymlink",
+			args:        []string{"--symlink", "x", "/a/l", "--tmpfs", "/a", "bash"},
+			errContains: "Can't mount on /a: runsc does not support a mount at or above --symlink /a/l",
+		},
+		{
+			name:        "DirAboveSymlink",
+			args:        []string{"--symlink", "x", "/a/l", "--dir", "/a", "bash"},
+			errContains: "Can't mount on /a: runsc does not support a mount at or above --symlink /a/l",
+		},
+		{
+			name:        "SymlinkOtherTarget",
+			args:        []string{"--symlink", "x", "/l", "--symlink", "y", "/l", "bash"},
+			errContains: "Can't make symlink at /l: runsc does not support a link at, above or below --symlink /l",
+		},
+		{
+			name:        "SymlinkEmptyTarget",
+			args:        []string{"--symlink", "", "/l", "bash"},
+			errContains: "Can't make symlink at /l: no such file or directory",
+		},
+		{
+			name:        "SymlinkAtRoot",
+			args:        []string{"--symlink", "x", "/", "bash"},
+			errContains: "Can't make symlink at /: destination exists and is not a symlink",
+		},
+		{
+			name:        "SymlinkAboveSymlink",
+			args:        []string{"--symlink", "x", "/a/l", "--symlink", "y", "/a", "bash"},
+			errContains: "Can't make symlink at /a: runsc does not support a link at, above or below --symlink /a/l",
+		},
+		{
+			name:        "SymlinkBelowSymlink",
+			args:        []string{"--symlink", "x", "/a", "--symlink", "y", "/a/l", "bash"},
+			errContains: "Can't make symlink at /a/l: runsc does not support a link at, above or below --symlink /a",
+		},
+		{
+			name:        "SymlinkAtMount",
+			args:        []string{"--tmpfs", "/t", "--symlink", "x", "/t", "bash"},
+			errContains: "Can't make symlink at /t: runsc does not support a link at, above or below the mount on /t",
+		},
+		{
+			// Outside a bind mount, --dir is a tmpfs mount.
+			name:        "SymlinkBelowDir",
+			args:        []string{"--dir", "/a", "--symlink", "x", "/a/l", "bash"},
+			errContains: "runsc does not support a link at, above or below the mount on /a",
+		},
+		{
+			name:        "SymlinkBelowDefaultMount",
+			args:        []string{"--symlink", "x", "/tmp/l", "bash"},
+			errContains: "runsc does not support a link at, above or below the mount on /tmp",
+		},
+		{
+			name:        "SymlinkAfterRootMount",
+			args:        []string{"--ro-bind", "/", "/", "--symlink", "x", "/l", "bash"},
+			errContains: "runsc does not support a link at, above or below the mount on /",
+		},
+		{
+			name:        "RootMountAfterSymlink",
+			args:        []string{"--symlink", "x", "/l", "--ro-bind", "/", "/", "bash"},
+			errContains: "Can't mount on /: runsc does not support a mount at or above --symlink /l",
+		},
+		{
+			name:        "MountOnSymlink",
+			args:        []string{"--symlink", "x", "/m", "--tmpfs", "/m", "bash"},
+			errContains: "Can't mount on /m: runsc does not support a mount at or above --symlink /m",
+		},
+		{
+			name:        "MissingSymlinkArg",
+			args:        []string{"--symlink", "x"},
+			errContains: "--symlink takes 2 arguments",
+		},
+		{
 			name: "RepeatedDir",
 			args: []string{"--dir", "/foo", "--perms", "0700", "--dir", "/foo", "bash"},
 			wantCfg: &bwrapConfig{

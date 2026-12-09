@@ -178,6 +178,88 @@ func TestBind(t *testing.T) {
 	}
 }
 
+func TestBindTry(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat("/mnt"); err != nil || !info.IsDir() {
+		t.Fatalf("bind destination /mnt is not a directory: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "input"), []byte("data\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	missing := filepath.Join(src, "missing")
+	tests := []struct {
+		name  string
+		args  []string
+		want  string
+		check func(t *testing.T)
+	}{
+		{
+			name: "SkippedWritableLeavesReadOnly",
+			args: []string{"--ro-bind", "/", "/", "--ro-bind-try", src, "/mnt", "--bind-try", missing, "/mnt", "--", "/bin/sh", "-c", "cat /mnt/input; touch /mnt/output || echo ro"},
+			want: "data\nro\n",
+		},
+		{
+			name: "WritableExistingSource",
+			args: []string{"--ro-bind", "/", "/", "--bind-try", src, "/mnt", "--", "/bin/sh", "-ec", "cat /mnt/input; printf 'new\n' > /mnt/out"},
+			want: "data\n",
+			check: func(t *testing.T) {
+				got, err := os.ReadFile(filepath.Join(src, "out"))
+				if err != nil {
+					t.Fatalf("reading output file: %v", err)
+				}
+				if want := "new\n"; string(got) != want {
+					t.Errorf("written file = %q, want %q", got, want)
+				}
+			},
+		},
+		{
+			name: "MissingSourceWithDir",
+			args: []string{"--ro-bind", "/", "/", "--tmpfs", "/mnt", "--ro-bind-try", missing, "/mnt/sub", "--dir", "/mnt/sub/dir", "--", "/bin/sh", "-ec", "test -d /mnt/sub/dir && echo ok"},
+			want: "ok\n",
+			check: func(t *testing.T) {
+				if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Stat(%q) = %v, want %v", missing, err, os.ErrNotExist)
+				}
+			},
+		},
+		{
+			name: "ReadOnlyRoot",
+			args: []string{"--ro-bind-try", "/", "/", "--", "/bin/sh", "-c", "test -w / && echo rw || echo ro"},
+			want: "ro\n",
+		},
+		{
+			// --bind-try before / exercises its registration in Cli.SetFlags.
+			name: "SkippedMissingRoot",
+			args: []string{"--bind-try", missing, "/", "--ro-bind", "/", "/", "--", "/bin/sh", "-ec", "test -f /etc/passwd && echo ok"},
+			want: "ok\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(specutils.ExePath, append([]string{"--root", newRunRootDir(t), "bwrap"}, tc.args...)...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+			if tc.check != nil {
+				tc.check(t)
+			}
+		})
+	}
+}
+
 func TestUserAndGroup(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)

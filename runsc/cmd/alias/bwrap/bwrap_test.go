@@ -429,6 +429,11 @@ func TestSubDirPath(t *testing.T) {
 func TestParseFlags(t *testing.T) {
 	// mntSrc is a host directory for --bind and --ro-bind sources.
 	mntSrc := t.TempDir()
+	// dangling is a symlink to a path that does not exist.
+	dangling := filepath.Join(t.TempDir(), "dangling")
+	if err := os.Symlink("missing", dangling); err != nil {
+		t.Fatal(err)
+	}
 	// rootBind is the mount --ro-bind / / produces.
 	rootBind := sandbox.Mount{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", ReadOnly: true, Recursive: true, Private: true, NoSuid: true, NoDev: true}
 
@@ -889,6 +894,78 @@ func TestParseFlags(t *testing.T) {
 				GID:  -1,
 				Args: []string{"bash"},
 			},
+		},
+		{
+			// An existing SRC adds a rw or ro bind mount; a missing SRC is
+			// skipped at parse time even after an earlier --dir for that path.
+			name: "BindTry",
+			args: []string{"--bind", mntSrc, "/mnt", "--dir", "/mnt/new", "--ro-bind-try", mntSrc + "/new", "/y", "--bind-try", mntSrc, "/rw", "--ro-bind-try", mntSrc, "/ro", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt"},
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/rw"},
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/ro", ReadOnly: true},
+				},
+				HostDirs: []HostDir{
+					{Dest: "/mnt/new", Path: mntSrc + "/new", Perms: 0755},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// SRC is missing or is a dangling symlink, so runsc skips the mount.
+			// runsc skips a missing SRC before checking DEST, so an empty DEST
+			// does not matter. A skipped mount does not back DEST, so --dir
+			// must not create a host directory under the missing SRC.
+			name: "BindTryMissingSource",
+			args: []string{"--bind-try", mntSrc + "/missing", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", dangling, "", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/mnt/new"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// An existing SRC gets the same options as with --bind.
+			name: "BindTryRootSource",
+			args: []string{"--bind-try", "/", "/mnt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "/", Destination: "/mnt", Recursive: true, Private: true, NoSuid: true, NoDev: true}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name:        "BindTryEmptySource",
+			args:        []string{"--bind-try", "", "/mnt", "bash"},
+			errContains: "--bind-try does not support an empty SRC",
+		},
+		{
+			name:        "RoBindTryEmptySource",
+			args:        []string{"--ro-bind-try", "", "/mnt", "bash"},
+			errContains: "--ro-bind-try does not support an empty SRC",
+		},
+		{
+			name:        "BindTrySourceNotDir",
+			args:        []string{"--ro-bind-try", "/dev/null/x", "/mnt", "bash"},
+			errContains: "Can't find source path /dev/null/x: stat /dev/null/x: not a directory",
+		},
+		{
+			name:        "MissingBindTryArg",
+			args:        []string{"--bind-try", "/mnt"},
+			errContains: "--bind-try takes 2 arguments",
+		},
+		{
+			name:        "MissingRoBindTryArg",
+			args:        []string{"--ro-bind-try", "/mnt"},
+			errContains: "--ro-bind-try takes 2 arguments",
 		},
 		{
 			name: "Version",

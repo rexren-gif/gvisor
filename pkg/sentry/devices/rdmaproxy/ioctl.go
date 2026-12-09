@@ -243,7 +243,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				return 0, err
 			}
 		}
-		mp, err := fd.prepareCreateDMA(t, staged)
+		mp, err := fd.driver.PrepareCreateDMA(t, hdr.ObjectID, attrs, staged[ib.UVERBS_ATTR_UHW_IN])
 		if err != nil {
 			log.Warningf("rdmaproxy: CQ/QP/SRQ CREATE page mirroring: %v", err)
 			return 0, err
@@ -522,18 +522,14 @@ func invokeWriteCmd(attrs []ib.UverbsAttr) uint32 {
 // prepareInvokeWriteRegMR mirrors the guest MR pages for a legacy write-path
 // REG_MR (the guest start/length live in the CORE_IN ib_uverbs_reg_mr blob,
 // which the generic loop already copied into a sentry buffer). It rewrites the
-// start field in that buffer to the sentry-side address. Returns nil for a
-// zero-length registration.
+// start field in that buffer to the sentry-side address.
 func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, staged map[uint16][]byte) (*MirroredPages, error) {
 	var cmd ib.UverbsRegMR
 	coreIn := staged[ib.UVERBS_ATTR_CORE_IN]
-	if coreIn == nil || len(coreIn) < cmd.SizeBytes() {
-		return nil, nil
+	if len(coreIn) < cmd.SizeBytes() {
+		return nil, linuxerr.EINVAL
 	}
 	cmd.UnmarshalBytes(coreIn)
-	if cmd.Length == 0 {
-		return nil, nil
-	}
 	mp, sentryVA, err := MirrorAppPages(t, cmd.Start, cmd.Length)
 	if err != nil {
 		return nil, err
@@ -545,13 +541,18 @@ func (fd *uverbsFD) prepareInvokeWriteRegMR(t *kernel.Task, staged map[uint16][]
 
 // prepareMRReg mirrors the guest pages referenced by the REG_MR ADDR/LENGTH
 // attributes (both inline u64 values) into the sentry and rewrites the inline
-// ADDR to the sentry-side address. Returns nil if the request carried no
-// address (e.g. an on-demand-paging or fd-backed registration).
+// ADDR to the sentry-side address. FD-backed registrations have no ADDR.
 func (fd *uverbsFD) prepareMRReg(t *kernel.Task, attrs []ib.UverbsAttr, xlats *[]xlat) (*MirroredPages, error) {
 	addr := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_ADDR)
-	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
-	if addr == nil || addr.Len == 0 || length == nil || length.Len == 0 || length.Data == 0 {
+	if addr == nil {
+		if findAttr(attrs, ib.UVERBS_ATTR_REG_MR_FD) == nil {
+			return nil, linuxerr.EINVAL
+		}
 		return nil, nil
+	}
+	length := findAttr(attrs, ib.UVERBS_ATTR_REG_MR_LENGTH)
+	if addr.Len != 8 || length == nil || length.Len != 8 {
+		return nil, linuxerr.EINVAL
 	}
 	mp, sentryVA, err := MirrorAppPages(t, addr.Data, length.Data)
 	if err != nil {
@@ -576,18 +577,6 @@ func (fd *uverbsFD) prepareDMABufFD(t *kernel.Task, attrs []ib.UverbsAttr, xlats
 	*xlats = append(*xlats, xlat{attr: a, orig: a.Data})
 	a.Data = uint64(uint32(hostFD))
 	return func() { file.DecRef(t) }, nil
-}
-
-// prepareCreateDMA hands the copied-in UHW_IN driver payload to the vendor
-// driver so it can mirror the CQ/QP/SRQ work-queue and doorbell buffers and
-// rewrite the embedded addresses in place.
-func (fd *uverbsFD) prepareCreateDMA(t *kernel.Task, staged map[uint16][]byte) (*PinnedDMABufs, error) {
-	uhw := staged[ib.UVERBS_ATTR_UHW_IN]
-	if uhw == nil {
-		// No driver payload (absent, or inline with no buffer pointers).
-		return nil, nil
-	}
-	return fd.driver.PrepareCreateDMA(t, uhw)
 }
 
 // wrapAsyncEventFD wraps the host async-event fd the kernel wrote into the FD

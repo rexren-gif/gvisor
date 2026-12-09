@@ -91,6 +91,10 @@ type Options struct {
 	// Runtime behavior.
 	debug    bool
 	debugLog string
+
+	// rootfsUpperTar is a tar archive that seeds the upper layer of the root
+	// filesystem overlay.
+	rootfsUpperTar []byte
 }
 
 // Option configures the Options struct.
@@ -300,6 +304,17 @@ func WithStateDir(dir string) Option {
 	}
 }
 
+// WithRootfsUpperTar seeds the upper layer of the root filesystem overlay
+// with the files in the tar archive data, in the format that
+// "runsc tar rootfs-upper" writes. The upper layer is kept in memory. Without
+// WithRootfs, the empty root directory gets mode 01777, as a tmpfs root. It
+// cannot be combined with WithSnapshot or with a read-only WithRootfs.
+func WithRootfsUpperTar(data []byte) Option {
+	return func(o *Options) {
+		o.rootfsUpperTar = data
+	}
+}
+
 // WithDebug turns on the sandbox's debug logging. The logs are written to
 // logPath, or to standard error when it is empty.
 func WithDebug(logPath string) Option {
@@ -307,6 +322,31 @@ func WithDebug(logPath string) Option {
 		o.debug = true
 		o.debugLog = logPath
 	}
+}
+
+// writeNewFile creates the file at path with data. It fails if path exists,
+// and it does not follow a symlink at path.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// chmodNoFollow sets the mode of the directory at path. It does not follow a
+// symlink at path.
+func chmodNoFollow(path string, mode uint32) error {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	return syscall.Fchmod(fd, mode)
 }
 
 // Sandbox represents a running gVisor sandbox where applications
@@ -502,6 +542,12 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	if os.Geteuid() != 0 && options.network == NetworkModeSandbox {
 		return nil, fmt.Errorf("sandbox networking requires running as root")
 	}
+	if len(options.rootfsUpperTar) > 0 && options.snapshot != nil {
+		return nil, fmt.Errorf("a rootfs upper tar cannot be combined with a snapshot")
+	}
+	if len(options.rootfsUpperTar) > 0 && options.rootReadonly {
+		return nil, fmt.Errorf("a rootfs upper tar cannot be combined with a read-only root")
+	}
 
 	stateDir = options.stateDir
 	ownStateDir = stateDir == ""
@@ -578,10 +624,30 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 			isCheckpointRestore = true
 		}
 	}
+	var rootfsUpperTar string
+	if len(options.rootfsUpperTar) > 0 {
+		rootfsUpperTar = filepath.Join(bundlePath(options.runtimeDir, options.id), "rootfs-upper.tar")
+		annotations = map[string]string{
+			"dev.gvisor.tar.rootfs.upper": rootfsUpperTar,
+		}
+		globalFlags = append(globalFlags, "--allow-rootfs-tar-annotation", "--overlay2=root:memory")
+	}
 	options.stateDir = stateDir
 	bundleDir, err = newBundle(options.toBundleConfig(annotations))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OCI bundle: %v", err)
+	}
+	if rootfsUpperTar != "" {
+		if err := writeNewFile(rootfsUpperTar, options.rootfsUpperTar); err != nil {
+			return nil, fmt.Errorf("failed to write rootfs upper tar: %w", err)
+		}
+		if options.rootPath == "" {
+			// The root directory is a lower layer of the sandbox root. Only
+			// the owner can reach it, since the bundle directory is private.
+			if err := chmodNoFollow(filepath.Join(bundleDir, defaultRootfsDir), 0777|syscall.S_ISVTX); err != nil {
+				return nil, fmt.Errorf("failed to set root directory mode: %w", err)
+			}
+		}
 	}
 
 	runscBin, err := resolveRunscPath()

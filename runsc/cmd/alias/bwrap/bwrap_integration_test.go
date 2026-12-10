@@ -16,8 +16,10 @@ package bwrap
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1393,4 +1395,84 @@ func TestVersion(t *testing.T) {
 			t.Errorf("stdout = %q, want %q", got, want)
 		}
 	})
+}
+
+// TestInfoAndBlockFD tests that runsc writes its PID to --info-fd, creates
+// the sandbox only after --block-fd has data, and ends on a signal during the
+// wait without a sandbox left behind.
+func TestInfoAndBlockFD(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	for _, tc := range []struct {
+		name    string
+		sig     unix.Signal
+		wantOut string
+	}{
+		{name: "Released", wantOut: "ran\n"},
+		{name: "Signal", sig: unix.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infoRead, infoWrite, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer infoRead.Close()
+			blockRead, blockWrite, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blockWrite.Close()
+			root := newRunRootDir(t)
+			cmd := exec.Command(specutils.ExePath, "--root", root, "bwrap", "--ro-bind", "/", "/", "--info-fd", "3", "--block-fd", "4", "--", "/bin/echo", "ran")
+			cmd.ExtraFiles = []*os.File{infoWrite, blockRead}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := testutil.StartCmd(cmd); err != nil {
+				t.Fatal(err)
+			}
+			infoWrite.Close()
+			blockRead.Close()
+
+			// End of file also shows that runsc closed --info-fd.
+			data, err := io.ReadAll(infoRead)
+			if err != nil {
+				t.Fatalf("reading --info-fd: %v", err)
+			}
+			var info map[string]int
+			if err := json.Unmarshal(data, &info); err != nil || info["child-pid"] != cmd.Process.Pid {
+				t.Errorf("--info-fd = %q, want child-pid %d", data, cmd.Process.Pid)
+			}
+			// No sandbox exists during the wait.
+			if out, _ := exec.Command(specutils.ExePath, "--root", root, "list", "--quiet").Output(); len(bytes.TrimSpace(out)) > 0 {
+				t.Errorf("sandboxes during the --block-fd wait: %q", out)
+			}
+
+			if tc.sig != 0 {
+				if err := cmd.Process.Signal(tc.sig); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := blockWrite.Write([]byte{0}); err != nil {
+				t.Fatal(err)
+			}
+			err = testutil.WaitCmd(cmd)
+			if tc.sig != 0 {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != tc.sig {
+					t.Errorf("runsc bwrap = %v, want death by %v", err, tc.sig)
+				}
+			} else if err != nil {
+				t.Errorf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != tc.wantOut {
+				t.Errorf("stdout = %q, want %q", got, tc.wantOut)
+			}
+			if out, _ := exec.Command(specutils.ExePath, "--root", root, "list", "--quiet").Output(); len(bytes.TrimSpace(out)) > 0 {
+				t.Errorf("sandboxes left after runsc exits: %q", out)
+			}
+		})
+	}
 }

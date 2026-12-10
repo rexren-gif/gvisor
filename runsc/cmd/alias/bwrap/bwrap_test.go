@@ -16,6 +16,7 @@ package bwrap
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,6 +40,9 @@ const (
 
 // permsPtr returns a pointer to perms, for sandbox.Mount.Mode.
 func permsPtr(perms uint32) *uint32 { return &perms }
+
+// fdPtr returns a pointer to fd, for bwrapConfig.InfoFD and BlockFD.
+func fdPtr(fd int) *int { return &fd }
 
 // wantIDMappings returns the mappings bwrap is expected to build for an
 // unshared user namespace that runs as containerID.
@@ -962,6 +966,34 @@ func TestParseFlags(t *testing.T) {
 			errContains: "Unknown option: --unknown",
 		},
 		{
+			// A repeated flag replaces the earlier FD.
+			name: "InfoAndBlockFD",
+			args: []string{"--info-fd", "5", "--block-fd", "4", "--info-fd", "3", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:     os.Environ(),
+				UID:     -1,
+				GID:     -1,
+				InfoFD:  fdPtr(3),
+				BlockFD: fdPtr(4),
+				Args:    []string{"bash"},
+			},
+		},
+		{
+			name:        "InfoFDNotANumber",
+			args:        []string{"--info-fd", "x", "bash"},
+			errContains: `--info-fd: "x" is not a valid file descriptor`,
+		},
+		{
+			name:        "BlockFDNegative",
+			args:        []string{"--block-fd", "-1", "bash"},
+			errContains: `--block-fd: "-1" is not a valid file descriptor`,
+		},
+		{
+			name:        "MissingInfoFDArg",
+			args:        []string{"--info-fd"},
+			errContains: "--info-fd takes 1 argument",
+		},
+		{
 			name:        "MissingDirArg",
 			args:        []string{"--dir"},
 			errContains: "--dir takes 1 argument",
@@ -1238,5 +1270,63 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) {
 	}
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestHandshake tests that --info-fd gets the PID of runsc and that a
+// --block-fd that is the same descriptor does not block.
+func TestHandshake(t *testing.T) {
+	p, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	c := &bwrapConfig{InfoFD: fdPtr(p[1]), BlockFD: fdPtr(p[1])}
+	if err := c.handshake(); err != nil {
+		t.Fatalf("handshake() failed: %v", err)
+	}
+	buf := make([]byte, 100)
+	n, err := unix.Read(p[0], buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("{\n    \"child-pid\": %d\n}\n", os.Getpid()); string(buf[:n]) != want {
+		t.Errorf("--info-fd got %q, want %q", buf[:n], want)
+	}
+	// handshake released the descriptor, so the peer gets end of file.
+	if n, err := unix.Read(p[0], buf); n != 0 || err != nil {
+		t.Errorf("read after the handshake = %d, %v, want end of file", n, err)
+	}
+}
+
+// TestHandshakeInvalidFD tests that a descriptor runsc did not inherit, and a
+// --block-fd that cannot be read, fail the handshake.
+func TestHandshakeInvalidFD(t *testing.T) {
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	for _, c := range []*bwrapConfig{
+		{InfoFD: fdPtr(p[1])},  // close-on-exec, so not inherited.
+		{BlockFD: fdPtr(1000)}, // not open.
+	} {
+		if err := c.handshake(); err == nil || !strings.Contains(err.Error(), "Invalid --") {
+			t.Errorf("handshake() = %v, want an invalid descriptor error", err)
+		}
+	}
+
+	// A non-blocking --block-fd with no data fails the read.
+	q, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(q[0])
+	defer unix.Close(q[1])
+	c := &bwrapConfig{BlockFD: fdPtr(q[1])}
+	if err := c.handshake(); err == nil || !strings.Contains(err.Error(), "failed to read from --block-fd") {
+		t.Errorf("handshake() = %v, want a read error", err)
 	}
 }

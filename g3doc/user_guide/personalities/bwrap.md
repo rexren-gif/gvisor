@@ -138,6 +138,8 @@ application itself sits in a host namespace.
 | `--new-session` | None | No-op. The flag exists to block `TIOCSTI` input injection into the host terminal, and the Sentry leaves `TIOCSTI` unimplemented. | No-op. The protection it asks for is already in place. |
 | `--die-with-parent` | None | No-op. The sandbox init process is a placeholder and the command runs as an exec inside it, so there is no parent-child relationship for `PR_SET_PDEATHSIG` to act on. | Accepted and ignored. Nothing signals the command when `runsc`'s parent dies. |
 | `--as-pid-1` | None | Runs the command as PID 1 of a new PID namespace inside the sandbox. When it exits, every process left in that namespace is killed. Without the flag, the placeholder init process is PID 1. | Does not require `--unshare-pid`, because the sandbox always has its own PID namespace. |
+| `--info-fd` | `<FD>` | Writes `{"child-pid": N}` to `FD` and closes it, before `runsc` creates the sandbox. `FD` must be an inherited descriptor. | `N` is the PID of `runsc`, not of a process in the sandbox namespaces, and the object has no `*-namespace` fields. `runsc` relays signals that it gets to the command once the command runs. A `SIGINT`, `SIGTERM` or `SIGHUP` to `N` after `--block-fd` releases, but before the command runs, ends `runsc` and can leave the sandbox running. |
+| `--block-fd` | `<FD>` | Waits until `FD` has data to read or reaches end of file, then creates the sandbox and runs the command. `--info-fd` is written first. `FD` must be an inherited descriptor. | A read error, for example on a non-blocking `FD` with no data, ends `runsc` instead of running the command. |
 
 <!-- mdformat on -->
 

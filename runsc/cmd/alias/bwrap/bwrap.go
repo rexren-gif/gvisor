@@ -98,6 +98,10 @@ type bwrapConfig struct {
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
+	// InfoFD is the --info-fd file descriptor, or nil.
+	InfoFD *int
+	// BlockFD is the --block-fd file descriptor, or nil.
+	BlockFD *int
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -460,8 +464,82 @@ func mkdir(path string, perms uint32, uid, gid int) error {
 	return unix.Chmod(path, perms|st.Mode&unix.S_ISGID)
 }
 
+// checkInherited checks that runsc inherited fd. runsc opens its own
+// descriptors close-on-exec.
+func checkInherited(fd int, name string) error {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err == nil && flags&unix.FD_CLOEXEC != 0 {
+		err = unix.EBADF
+	}
+	if err != nil {
+		return fmt.Errorf("bwrap: Invalid --%s %d: %v", name, fd, err)
+	}
+	return nil
+}
+
+// release closes the open file of fd and puts /dev/null, close-on-exec, at
+// fd. Thus the processes that run the sandbox do not keep the file open, and
+// a later open, or a use of fd as a stdio descriptor, does not get another
+// file.
+func release(fd int) error {
+	null, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(null)
+	return unix.Dup3(null, fd, unix.O_CLOEXEC)
+}
+
+// handshake writes the PID of runsc as "child-pid" to --info-fd, then waits
+// until --block-fd has data to read or reaches end of file. It reads at most
+// one byte. It releases both descriptors.
+func (c *bwrapConfig) handshake() error {
+	for _, f := range []struct {
+		fd   *int
+		name string
+	}{{c.InfoFD, flagInfoFD}, {c.BlockFD, flagBlockFD}} {
+		if f.fd != nil {
+			if err := checkInherited(*f.fd, f.name); err != nil {
+				return err
+			}
+		}
+	}
+	if c.InfoFD != nil {
+		if _, err := unix.Write(*c.InfoFD, fmt.Appendf(nil, "{\n    \"child-pid\": %d\n}\n", os.Getpid())); err != nil {
+			return fmt.Errorf("bwrap: failed to write to --%s: %v", flagInfoFD, err)
+		}
+		if err := release(*c.InfoFD); err != nil {
+			return fmt.Errorf("bwrap: failed to close --%s: %v", flagInfoFD, err)
+		}
+	}
+	// If --block-fd is --info-fd, it is now /dev/null, which is at end of
+	// file.
+	if c.BlockFD != nil {
+		var b [1]byte
+		for {
+			_, err := unix.Read(*c.BlockFD, b[:])
+			if err == nil {
+				break
+			}
+			if err != unix.EINTR {
+				return fmt.Errorf("bwrap: failed to read from --%s: %v", flagBlockFD, err)
+			}
+		}
+		if err := release(*c.BlockFD); err != nil {
+			return fmt.Errorf("bwrap: failed to close --%s: %v", flagBlockFD, err)
+		}
+	}
+	return nil
+}
+
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
+	// The sandbox does not exist until the --info-fd and --block-fd
+	// handshake is complete.
+	if err := c.handshake(); err != nil {
+		return util.Errorf("%v", err)
+	}
+
 	opts, err := c.prepareSandbox()
 	if err != nil {
 		return util.Errorf("%v", err)

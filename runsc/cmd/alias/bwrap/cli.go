@@ -66,6 +66,7 @@ const (
 	flagDir           = "dir"
 	flagAsPID1        = "as-pid-1"
 	flagDev           = "dev"
+	flagSymlink       = "symlink"
 	flagVersion       = "version"
 )
 
@@ -106,6 +107,7 @@ type Cli struct {
 	dir           string
 	asPID1        bool
 	dev           string
+	symlink       string
 	version       bool
 }
 
@@ -155,6 +157,7 @@ func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.dir, flagDir, "", "Create dir at DEST")
 	f.BoolVar(&c.asPID1, flagAsPID1, false, "Do not install a reaper process with PID=1")
 	f.StringVar(&c.dev, flagDev, "", "Mount new dev on DEST")
+	f.StringVar(&c.symlink, flagSymlink, "", "Create symlink at DEST that points to TARGET")
 	f.BoolVar(&c.version, flagVersion, false, "Print the version and exit.")
 
 	// Override the default usage function to print the custom usage message.
@@ -258,6 +261,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 			i, err = cfg.parseAsPID1(bwrapArgs, i)
 		case flagDev:
 			i, err = cfg.parseDev(bwrapArgs, i)
+		case flagSymlink:
+			i, err = cfg.parseSymlink(bwrapArgs, i)
 		default:
 			return nil, fmt.Errorf("bwrap: Unknown option: %s", arg)
 		}
@@ -437,8 +442,11 @@ func (c *bwrapConfig) parseDir(args []string, i int) (int, error) {
 	if i+1 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagDir)
 	}
-	dst := args[i+1]
 	perms := c.takePerms()
+	dst, err := c.resolveLinks(args[i+1])
+	if err != nil {
+		return i, err
+	}
 	if bind, hostPath, ok := c.hostPath(dst); ok {
 		dir := HostDir{Dest: dst, Path: hostPath, ReadOnly: bind.ReadOnly, Perms: defaultDirPerms}
 		if perms != nil {
@@ -545,7 +553,10 @@ func (c *bwrapConfig) parseProc(args []string, i int) (int, error) {
 		return i, fmt.Errorf("--%s takes 1 argument", flagProc)
 	}
 
-	dst := filepath.Clean(args[i+1])
+	dst, err := c.resolveLinks(args[i+1])
+	if err != nil {
+		return i, err
+	}
 	for _, m := range c.Mounts {
 		if m.Type == sandbox.MountTypeProc && m.Destination == dst {
 			return i + 2, nil
@@ -568,7 +579,10 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagDev)
 	}
 
-	dst := filepath.Clean(args[i+1])
+	dst, err := c.resolveLinks(args[i+1])
+	if err != nil {
+		return i, err
+	}
 	for _, m := range append(defaultMounts(), c.Mounts...) {
 		if m.Type == sandbox.MountTypeDevtmpfs && m.Destination == dst {
 			return i + 2, nil
@@ -585,6 +599,40 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 	c.Mounts = append(c.Mounts, dev, pts)
 
 	return i + 2, nil
+}
+
+// parseSymlink handles --symlink TARGET DEST. runsc creates every link in the
+// root filesystem before it mounts anything, so a link must not be at, above
+// or below an earlier mount, or above or below another link. A repeated link
+// with the same TARGET is a no-op.
+func (c *bwrapConfig) parseSymlink(args []string, i int) (int, error) {
+	if i+2 >= len(args) {
+		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagSymlink)
+	}
+	target, dst := args[i+1], filepath.Join("/", args[i+2])
+	if target == "" {
+		return i, fmt.Errorf("bwrap: Can't make symlink at %s: %v", dst, unix.ENOENT)
+	}
+	if dst == "/" {
+		return i, fmt.Errorf("bwrap: Can't make symlink at %s: destination exists and is not a symlink", dst)
+	}
+	for _, s := range c.Symlinks {
+		if s.Dest == dst && s.Target == target {
+			return i + 3, nil
+		}
+	}
+	for _, m := range append(defaultMounts(), c.Mounts...) {
+		if mdst := filepath.Join("/", m.Destination); atOrBelow(dst, mdst) || atOrBelow(mdst, dst) {
+			return i, fmt.Errorf("bwrap: Can't make symlink at %s: runsc does not support a link at, above or below the mount on %s", dst, mdst)
+		}
+	}
+	for _, s := range c.Symlinks {
+		if atOrBelow(dst, s.Dest) || atOrBelow(s.Dest, dst) {
+			return i, fmt.Errorf("bwrap: Can't make symlink at %s: runsc does not support a link at, above or below --%s %s", dst, flagSymlink, s.Dest)
+		}
+	}
+	c.Symlinks = append(c.Symlinks, Symlink{Target: target, Dest: dst})
+	return i + 3, nil
 }
 
 // TODO: b/518882196 - Support joining existing user namespaces.

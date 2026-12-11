@@ -50,6 +50,7 @@ line unchanged.
 | `--perms` | `<OCTAL>` | Sets the mode of the mount created by the next `--tmpfs` or `--dir`. Must come right before that flag, takes an octal value up to `07777`, and may appear once per action. | Without it, the mount keeps the `tmpfs` default of `01777`, where `bwrap` uses `0755`. `--file`, `--bind-data`, and `--ro-bind-data` are not supported yet. |
 | `--proc` | `<DEST>` | Mounts a new `procfs` filesystem at `DEST`. Repeating the same `DEST` on one command line is a no-op. | `/proc` is mounted in every sandbox whether or not you pass the flag. |
 | `--dev` | `<DEST>` | Mounts gVisor's `dev` filesystem at `DEST` and a new `devpts` at `DEST/pts`. Repeating the same `DEST` on one command line is a no-op. | The device nodes come from the Sentry, not from host bind mounts. `/dev` is mounted in every sandbox whether or not you pass the flag. |
+| `--symlink` | `<TARGET> <DEST>` | Creates a symbolic link at `DEST` that points to `TARGET`. Missing parents of `DEST` get mode `0755`, as for a mount point. The sandbox user owns the link and the parents. Repeating the same `TARGET` and `DEST` is a no-op. | `runsc` creates the links in the root filesystem before any mount, so a link must not be at, above or below an earlier mount, and a later mount must not be at or above a link. Mounts include a mount on `/`, the default `/tmp`, and a `--dir` outside a bind mount, which is a `tmpfs` mount. A link must not be above or below another link. Missing parents get mode `0755`, where `bwrap` uses `0700`. |
 
 <!-- mdformat on -->
 
@@ -69,7 +70,8 @@ line unchanged.
 > those filesystems. These defaults are applied first and the command line is
 > layered on top of them, so a mount you ask for at one of those paths wins. If
 > no root mount (`/`) is specified, gVisor initializes a fresh `tmpfs` root
-> filesystem at `/`.
+> filesystem at `/`. With `--symlink`, the root is instead an empty directory
+> with an in-memory upper layer that holds the links.
 
 ### Namespace & Isolation Controls
 

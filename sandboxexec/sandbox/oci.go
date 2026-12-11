@@ -249,21 +249,37 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 	return spec, nil
 }
 
+// bundlePath returns the directory of the OCI bundle of sandbox id.
+func bundlePath(runtimeDir, id string) string {
+	return filepath.Join(runtimeDir, id)
+}
+
 // newBundle creates an OCI bundle on the fly with the given configuration and
 // returns its directory.
-func newBundle(cfg bundleConfig) (string, error) {
+func newBundle(cfg bundleConfig) (_ string, retErr error) {
 	spec, err := newSpec(cfg)
 	if err != nil {
 		return "", err
 	}
 
-	bundleDir := filepath.Join(cfg.RuntimeDir, cfg.ID)
-	createDir := bundleDir
-	if cfg.RootPath == "" {
-		createDir = filepath.Join(bundleDir, defaultRootfsDir)
+	bundleDir := bundlePath(cfg.RuntimeDir, cfg.ID)
+	if err := os.MkdirAll(cfg.RuntimeDir, 0700); err != nil {
+		return "", fmt.Errorf("failed to create runtime directory: %w", err)
 	}
-	if err := os.MkdirAll(createDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create bundle directories: %w", err)
+	// Only the owner may reach the bundle, from the moment it exists. Mkdir
+	// fails if another user created the directory first.
+	if err := os.Mkdir(bundleDir, 0700); err != nil {
+		return "", fmt.Errorf("failed to create bundle directory: %w", err)
+	}
+	defer func() {
+		if retErr != nil {
+			os.RemoveAll(bundleDir)
+		}
+	}()
+	if cfg.RootPath == "" {
+		if err := os.Mkdir(filepath.Join(bundleDir, defaultRootfsDir), 0755); err != nil {
+			return "", fmt.Errorf("failed to create root directory: %w", err)
+		}
 	}
 
 	// Write the spec to config.json
